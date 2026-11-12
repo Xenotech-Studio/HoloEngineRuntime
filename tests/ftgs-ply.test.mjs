@@ -224,3 +224,45 @@ test('actual component load/sync callbacks select 4D by PLY content and reuse co
     else if(temporal===null) assert.equal(calls[0],'splat-loader');
   }
 });
+
+test('FTGS above 1 GiB decodes all records and uploads through three bounded texture objects', async () => {
+  const { createDataTextureArray, getDataTextureSet } = await import('../src/utils/dataTextureArray.js');
+  const count = 2097153; // First point beyond the former 1 GiB runtime limit.
+  const one = fixture({ degree: 0, count: 1, metadata: comments.map(c => c === 'sh_degree 3' ? 'sh_degree 0' : c) });
+  const end = one.indexOf('end_header\n') + 'end_header\n'.length;
+  const header = Buffer.from(one.subarray(0, end).toString().replace('element vertex 1\n', `element vertex ${count}\n`));
+  const input = Buffer.allocUnsafe(header.length + (one.length - end) * count);
+  header.copy(input);
+  input.fill(one.subarray(end), header.length);
+  const texture = parseFtgsPly(input, url);
+  assert.equal(texture.gaussianCount, count);
+  assert.equal(texture.gaussStridePixels, 32);
+  assert.ok(texture.data.byteLength > 2 ** 30);
+  assert.equal(texture.data.buffer, texture.buffer.buffer);
+  for (const i of [0, 1048575, 1048576, 2097151, 2097152]) {
+    assert.deepEqual(texture.buffer.subarray(i * 128, (i + 1) * 128), texture.buffer.subarray(0, 128));
+  }
+  for (const maxSize of [8192, 16384]) {
+    const allocations = [], uploads = [];
+    const gl = { MAX_TEXTURE_SIZE: 1, MAX_ARRAY_TEXTURE_LAYERS: 2, UNPACK_ALIGNMENT: 3,
+      NO_ERROR: 0, getParameter: p => p === 1 ? maxSize : p === 2 ? 256 : p === 3 ? 4 : 16,
+      createTexture: () => ({}), bindTexture() {}, texParameteri() {}, pixelStorei() {},
+      texStorage3D: (...args) => allocations.push(args.slice(3)),
+      texSubImage3D: (...args) => uploads.push(args.at(-1)), getError: () => 0, deleteTexture() {} };
+    const handle = createDataTextureArray(gl, texture.data, texture.width, false, { stride: texture.gaussStridePixels });
+    const plan = getDataTextureSet(handle);
+    assert.equal(plan.textures.length, 3);
+    assert.equal(plan.pointsPerSlab, 1048576);
+    assert.ok(allocations.every(([w,h,l]) => w <= maxSize && h <= maxSize && w*h*l*16 <= 512*1024*1024));
+    assert.equal(uploads.reduce((n, view) => n + view.byteLength, 0), texture.data.byteLength);
+    assert.ok(uploads.every(view => view.buffer === texture.data.buffer));
+    for (const i of [1048575,1048576,1048577,2097151,2097152]) {
+      const slab = plan.slabs[Math.floor(i / plan.pointsPerSlab)];
+      const localTexel = (i % plan.pointsPerSlab) * 32;
+      const layer = Math.floor(localTexel / (slab.width * slab.height));
+      const row = Math.floor(localTexel / slab.width) % slab.height;
+      const col = localTexel % slab.width;
+      assert.equal(slab.start + (layer * slab.height + row) * slab.width + col, i * 32);
+    }
+  }
+});

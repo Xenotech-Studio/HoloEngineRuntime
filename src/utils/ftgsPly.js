@@ -112,8 +112,11 @@ export function parseFtgsPly(input, url) {
   if (!Number.isSafeInteger(payloadBytes) || bytes.length - headerBytes !== payloadBytes) fail('truncated/trailing payload or vertex count/stride mismatch');
 
   const width = 4096, height = Math.max(1, Math.ceil(count * 32 / width));
-  if (width * height * 16 > 1073741824) fail('runtime texture exceeds 1 GiB limit');
-  const runtime = new Float32Array(width * height * 4);
+  // CPU record layout only: GPU dimensions and sampler capacity are checked
+  // by createDataTextureArray, which splits this buffer across texture objects.
+  let runtime;
+  try { runtime = new Float32Array(width * height * 4); }
+  catch { fail(`cannot allocate ${width * height * 16} bytes for decoded CPU records`); }
   const offsets = Object.fromEntries(fields.map((f, i) => [f.name, i * 4]));
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   // Export clamps the log-domain parameter then stores float32; compare in

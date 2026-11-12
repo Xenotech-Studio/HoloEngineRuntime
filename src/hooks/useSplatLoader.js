@@ -135,7 +135,7 @@ export function useSplatLoader() {
           const { done, value } = await sourceReader.read();
           if (done) break;
           total += value.length;
-          if (total > 1073741824) throw new Error('KiriV: input exceeds 1 GiB limit');
+          if (!Number.isSafeInteger(total)) throw new Error('KiriV: input byte count exceeds safe integer range');
           parts.push(value);
         }
         const bytes = new Uint8Array(total);

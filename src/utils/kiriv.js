@@ -73,9 +73,11 @@ export function parseKiriV(input) {
   if (start > bytes.length || bytes.length - start !== header.size) fail('truncated/trailing/out-of-bounds payload');
   for (let i = 12 + length; i < start; i++) if (bytes[i] !== 0) fail('nonzero alignment padding');
   const width = 4096, height = Math.max(1, Math.ceil(header.gaussian_count * 32 / width));
-  // Explicit CPU memory budget, not silent partial loading.
-  if (width * height * 16 > 1073741824) fail('decoded runtime texture exceeds 1 GiB limit');
-  const runtime = new Float32Array(width * height * 4);
+  // CPU record layout only: GPU dimensions and sampler capacity are checked
+  // by createDataTextureArray, which splits this buffer across texture objects.
+  let runtime;
+  try { runtime = new Float32Array(width * height * 4); }
+  catch { fail(`cannot allocate ${width * height * 16} bytes for decoded CPU records`); }
   const delta = header.time.range[1] - header.time.range[0];
   const a = new Float32Array(26 + colors);
   for (let row = 0; row < header.gaussian_count; row++) {
