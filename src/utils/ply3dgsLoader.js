@@ -4,7 +4,7 @@
  */
 
 import { createStandardWorkerMessageHandler } from './splatObjectLoader';
-import { createDepthWorker } from './depthWorker';
+import { createDepthWorker, postDepthSortData } from './depthWorker';
 import { createDataTextureArray, getDataTextureSet, deleteDataTexture, dataTextureUnits } from './dataTextureArray';
 
 export function create3DGSTexture(gl, textureData) {
@@ -63,7 +63,7 @@ export function create3DGSWorker(textureBuffer, vertexCount, onMessage, onError)
   const worker = createDepthWorker();
   if (onMessage) worker.onmessage = onMessage;
   if (onError) worker.onerror = onError;
-  worker.postMessage({ texture: textureBuffer, vertexCount, remaining: 0 });
+  postDepthSortData(worker, { texture: textureBuffer, vertexCount, remaining: 0 });
   return worker;
 }
 

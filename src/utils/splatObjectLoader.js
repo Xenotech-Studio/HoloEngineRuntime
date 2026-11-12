@@ -3,7 +3,7 @@ import { createDataTextureArray, deleteDataTexture } from './dataTextureArray';
  * Splat对象加载工具函数（HoloEngineRuntime 内置）
  */
 
-import { createDepthWorker } from './depthWorker';
+import { createDepthWorker, postDepthSortData } from './depthWorker';
 import { getGLErrorName } from '../core/utils/webgl';
 
 export function createSplatTexture(gl, textureData) {
@@ -19,7 +19,7 @@ export function createSplatWorker(textureBuffer, onMessage, onError, gaussStride
   const worker = createDepthWorker();
   if (onMessage) worker.onmessage = onMessage;
   if (onError) worker.onerror = onError;
-  worker.postMessage({ texture: textureBuffer, remaining: 0, gaussStridePixels,
+  postDepthSortData(worker, { texture: textureBuffer, remaining: 0, gaussStridePixels,
     vertexCount: metadata.gaussianCount, precisionVariant: metadata.precisionVariant,
     representation: metadata.representation });
   return worker;

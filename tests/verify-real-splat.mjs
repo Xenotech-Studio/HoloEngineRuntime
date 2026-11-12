@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import vm from 'node:vm';
 import { Worker } from 'node:worker_threads';
-import { createWorker } from '../src/utils/depthWorker.js';
+import { createWorker, postDepthSortData } from '../src/utils/depthWorker.js';
 import { dataTextureSlabs, createDataTextureArray, getDataTextureSet, deleteDataTexture } from '../src/utils/dataTextureArray.js';
 import { validateLegacyChunk } from '../src/utils/kiriv.js';
 
@@ -149,37 +149,27 @@ report.peakRssDeltaToPayloadRatio=(report.afterVerification.peakRssBytes-report.
 report.arrayBufferBytesToPayloadRatio=report.afterVerification.arrayBuffers/header.size;
 closeSync(fd);
 if (process.argv.includes('--worker')) {
-  // Optional second measurement: real structured-clone delivery and the actual
-  // depth worker's decoder. No GPU and no sorting/SIMD cache are allocated here.
-  console.error('Measuring real worker structured clone and decoded arrays...');
   report.beforeWorker=memory();
   const workerCode=`
     const {parentPort}=require('node:worker_threads');
-    const vm=require('node:vm');
-    const allocations=[];
-    const TrackedFloat32Array=new Proxy(Float32Array,{construct(target,args){
-      if(typeof args[0]==='number')allocations.push(args[0]*4);
-      return Reflect.construct(target,args);
-    }});
-    const self={postMessage(){}};
-    vm.runInNewContext(${JSON.stringify('('+createWorker.toString()+')(self);')},
-      {self,Float32Array:TrackedFloat32Array,Uint32Array,Int32Array,setTimeout});
+    globalThis.MessageChannel=undefined;
+    const self={postMessage: result=>parentPort.postMessage({vertexCount:result.vertexCount, sorted:result.depthIndex.length})};
+    (${createWorker.toString()})(self);
     parentPort.on('message',data=>{
-      const before=process.memoryUsage();
-      const start=performance.now();
       self.onmessage({data});
-      parentPort.postMessage({incomingBytes:data.texture.byteLength,allocations,
-        decodeMs:performance.now()-start,before,after:process.memoryUsage()});
+      const view=[1,0,.2,0,0,1,.3,0,0,0,1,0,0,0,0,1];
+      self.onmessage({data:{view,time:.5,snapshot:{requestId:1}}});
     });`;
   const worker=new Worker(workerCode,{eval:true});
   try {
     const completed=new Promise((resolve,reject)=>{worker.once('message',resolve);worker.once('error',reject);});
-    // Intentionally no transfer list: identical ownership to createSplatWorker.
-    worker.postMessage({texture:texture.buffer,remaining:0,gaussStridePixels:texture.gaussStridePixels});
+    postDepthSortData(worker,{texture:texture.buffer,remaining:0,gaussStridePixels:texture.gaussStridePixels});
     report.worker=await completed;
     report.afterWorker=memory();
-    assert.equal(report.worker.incomingBytes,header.size);
-    assert.deepEqual(report.worker.allocations,[n*3*4,n*9*4,n*4]);
+    assert.equal(report.worker.vertexCount,n);
+    assert.equal(report.worker.sorted,n);
+    report.transferredBytes=n*52;
+    assert.equal(texture.buffer.byteLength,header.size);
   } finally {await worker.terminate();}
 }
 console.log(JSON.stringify(report,null,2));

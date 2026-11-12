@@ -1,3 +1,4 @@
+import { postDepthSortData } from '../src/utils/depthWorker.js';
 import { createDataTextureArray } from '../src/utils/dataTextureArray.js';
 // Behavioral replacement for the temporary 40c8d81 source-byte lock.
 import assert from 'node:assert/strict';
@@ -73,14 +74,14 @@ export async function verifyLegacyContract() {
   // splatObjectLoader: effective count, metadata, and exact upload data survive setup.
   const requests=[],uploads=[], worker={postMessage:m=>requests.push(m)};
   const loader=moduleVM(read('src/utils/splatObjectLoader.js'),['calculateVertexCount','loadAndSetupSplatObject'],
-    {createDataTextureArray,createDepthWorker:()=>worker,getGLErrorName:()=>'',Uint32Array,Float32Array});
+    {postDepthSortData,createDataTextureArray,createDepthWorker:()=>worker,getGLErrorName:()=>'',Uint32Array,Float32Array});
   const texture=parseKiriV(nativeFile()), target={};
   const gl=new Proxy({NO_ERROR:0,getError:()=>0,getParameter:()=>16384,createTexture:()=>({}),createBuffer:()=>({}),texSubImage3D:(...args)=>uploads.push(args)},
     {get:(target,key)=>target[key]??(()=>{})});
   loader.loadAndSetupSplatObject({gl,textureData:texture,targetObject:target});
-  assert.equal(target.vertexCount,1); assert.equal(requests[0].vertexCount,1);
-  assert.equal(requests[0].gaussStridePixels,32); assert.equal(requests[0].precisionVariant,'kiriv_f32');
-  assert.equal(requests[0].representation,'freetimegs');
+  assert.equal(target.vertexCount,1); assert.equal(requests[0].sortData.vertexCount,1);
+  assert.equal(requests[0].texture,undefined);
+  assert.deepEqual([...requests[0].sortData.positions], [...texture.buffer.subarray(0,3)]);
   assert.equal(target.representation,'freetimegs');assert.equal(target.colorEncoding,'sh');assert.equal(target.shDegree,0);
   assert.deepEqual(uploads[0].at(-1),texture.data);
   assert.equal(uploads[0].at(-1).buffer,texture.data.buffer);

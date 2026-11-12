@@ -85,3 +85,32 @@ per-object allocation caps, not exhaustion of total system/GPU memory.
 No active-set optimization, compressed transport or chunk streaming is claimed.
 CPU formula/SH validation and offline GLSL compilation are not pixel validation;
 visual acceptance needs an available WebGL2 device and matching reference cameras.
+
+### Large-model depth sorting
+
+`createSplatWorker` and `create3DGSWorker` extract a dedicated sort dataset before
+posting: float32 xyz (3), polynomial motion (9), and temporal center (1), or
+52 bytes per effective point. `postDepthSortData` transfers all three backing
+ArrayBuffers; the worker adopts those arrays directly. SH, rotation, scale,
+opacity and texture padding never cross the worker boundary. The rendering
+buffer remains attached for GPU upload, picking and context restoration.
+No SharedArrayBuffer, COOP or COEP is required. The old texture-message decoder
+remains compatible for callers outside these constructors.
+
+For 5,000,064 FTGS points the transfer owns 260,003,328 bytes, instead of cloning
+2,560,032,768 bytes of runtime records. Sorting additionally needs an int32
+scratch array and transferable uint32 result (20,000,256 bytes each), plus two
+256 KiB bucket tables; additional recycled/in-flight results can coexist.
+The optional SIMD cache is already disabled above its 256 MiB budget.
+
+Extraction is synchronous once at load, so very large files can briefly stall
+the main thread. Recurring sorts remain in the worker. There is no automatic
+main-thread-sort fallback: it would still need the sort arrays and would freeze
+interaction during every sort. CPU allocation failure remains possible, as do
+GPU/unified-memory exhaustion and duplicate allocations in simultaneous viewers.
+
+CPU probes (no GPU): `node tests/verify-ftgs-sort-transfer.mjs` constructs and
+decodes a degree-3, 5,000,064-point FTGS PLY and sorts in a real Node worker;
+`node tests/verify-real-splat.mjs /path/stg_7000.splatv --worker` uses the actual
+streaming loader, validates the real file checksum, transfers and sorts it.
+Both report RSS/high-water memory; these are not browser/GPU peak measurements.

@@ -1,3 +1,79 @@
+// Decode only sorting fields before crossing the worker boundary. Render records
+// stay on the main thread for upload, picking and context recreation.
+function buildDepthSortData(message) {
+  // half-float (IEEE 754 binary16) decoder. Same convention as GLSL unpackHalf2x16.
+  function halfBitsToFloat(h) {
+    const s = (h & 0x8000) >> 15;
+    const e = (h & 0x7C00) >> 10;
+    const f = h & 0x03FF;
+    if (e === 0) return (s ? -1 : 1) * Math.pow(2, -14) * (f / 1024);
+    if (e === 31) return f ? NaN : ((s ? -1 : 1) * Infinity);
+    return (s ? -1 : 1) * Math.pow(2, e - 15) * (1 + f / 1024);
+  }
+
+  const texture = message.texture;
+  let vertexCount, positions, motion, trbfCenter, hasMotion;
+  // lite: 16 u32/gauss; hp_scale_rot: 32 u32/gauss. xyz 始终位于每个 gauss 的前 3 个 fp32（u32[0..2]）。
+  const strideU32 = (message.gaussStridePixels ? message.gaussStridePixels : 4) * 4;
+  if (message.vertexCount !== undefined && message.vertexCount !== null) {
+    vertexCount = message.vertexCount;
+  } else {
+    vertexCount = Math.floor((texture.byteLength - (message.remaining || 0)) / 4 / strideU32);
+  }
+  if (!Number.isSafeInteger(vertexCount) || vertexCount < 0 || vertexCount * strideU32 * 4 > texture.byteLength) throw new Error('Invalid worker vertexCount');
+  if (message.representation !== undefined && !['stg', 'freetimegs'].includes(message.representation)) throw new Error('Unknown worker representation');
+  const kiriv = message.precisionVariant === 'kiriv_f32';
+  if (kiriv && strideU32 !== 128) throw new Error('Invalid KiriV runtime stride');
+  positions = new Float32Array(vertexCount * 3);
+  // E5: 同时解出 motion + trbf_center，给 motion-evolved depth sort 用。
+  // 这块解码是 one-shot, 后续每帧 sort 只读这两个数组。
+  motion = new Float32Array(vertexCount * 9);
+  trbfCenter = new Float32Array(vertexCount);
+  const u32view = new Uint32Array(texture.buffer, texture.byteOffset, texture.length);
+  for (let i = 0; i < vertexCount; i++) {
+    const base = strideU32 * i;
+    positions[3 * i + 0] = texture[base + 0];
+    positions[3 * i + 1] = texture[base + 1];
+    positions[3 * i + 2] = texture[base + 2];
+    if (kiriv) {
+      motion.set(texture.subarray(base + 13, base + 22), 9 * i);
+      trbfCenter[i] = texture[base + 11];
+      continue;
+    }
+    // motion: u32[8..12] = pack_half2x16 of motion_0..motion_8 + pad
+    const m8 = u32view[base + 8], m9 = u32view[base + 9], m10 = u32view[base + 10],
+          m11 = u32view[base + 11], m12 = u32view[base + 12];
+    const mb = 9 * i;
+    motion[mb + 0] = halfBitsToFloat(m8 & 0xFFFF);
+    motion[mb + 1] = halfBitsToFloat(m8 >>> 16);
+    motion[mb + 2] = halfBitsToFloat(m9 & 0xFFFF);
+    motion[mb + 3] = halfBitsToFloat(m9 >>> 16);
+    motion[mb + 4] = halfBitsToFloat(m10 & 0xFFFF);
+    motion[mb + 5] = halfBitsToFloat(m10 >>> 16);
+    motion[mb + 6] = halfBitsToFloat(m11 & 0xFFFF);
+    motion[mb + 7] = halfBitsToFloat(m11 >>> 16);
+    motion[mb + 8] = halfBitsToFloat(m12 & 0xFFFF);
+    // trbf: u32[15] low half = trbf_center, high half = exp(trbf_scale) (not needed for sort)
+    trbfCenter[i] = halfBitsToFloat(u32view[base + 15] & 0xFFFF);
+  }
+  // 一次性扫描判定: motion 是否非零. 3DGS splatv u32[8..15] 全 0, 不必每帧 re-sort.
+  hasMotion = false;
+  for (let k = 0; k < motion.length; k++) {
+    if (motion[k] !== 0) { hasMotion = true; break; }
+  }
+  return { positions, motion, trbfCenter, vertexCount, hasMotion };
+}
+
+function postDepthSortData(worker, message) {
+  try {
+    const sortData = buildDepthSortData(message);
+    worker.postMessage({ sortData }, [sortData.positions.buffer, sortData.motion.buffer, sortData.trbfCenter.buffer]);
+  } catch (error) {
+    worker.terminate();
+    throw error;
+  }
+}
+
 // Depth sorting Worker 代码
 // 这个文件包含 Worker 的代码，会被转换为 Blob URL
 
@@ -73,16 +149,6 @@ function createWorker(self, wasmUrl = null, initialSimd = null) {
   let sortStrategy = 'back-to-front';
 
   let enableDebugLogs = false;
-
-  // half-float (IEEE 754 binary16) decoder. Same convention as GLSL unpackHalf2x16.
-  function halfBitsToFloat(h) {
-    const s = (h & 0x8000) >> 15;
-    const e = (h & 0x7C00) >> 10;
-    const f = h & 0x03FF;
-    if (e === 0) return (s ? -1 : 1) * Math.pow(2, -14) * (f / 1024);
-    if (e === 31) return f ? NaN : ((s ? -1 : 1) * Infinity);
-    return (s ? -1 : 1) * Math.pow(2, e - 15) * (1 + f / 1024);
-  }
 
   let lastSortedTime = NaN;
 
@@ -267,56 +333,18 @@ function createWorker(self, wasmUrl = null, initialSimd = null) {
       if (freeDepthBuffers.length > 4) freeDepthBuffers.shift();
       return;
     }
-    if (e.data.texture) {
-      let texture = e.data.texture;
-      // lite: 16 u32/gauss; hp_scale_rot: 32 u32/gauss. xyz 始终位于每个 gauss 的前 3 个 fp32（u32[0..2]）。
-      const strideU32 = (e.data.gaussStridePixels ? e.data.gaussStridePixels : 4) * 4;
-      if (e.data.vertexCount !== undefined && e.data.vertexCount !== null) {
-        vertexCount = e.data.vertexCount;
-      } else {
-        vertexCount = Math.floor((texture.byteLength - (e.data.remaining || 0)) / 4 / strideU32);
+    if (e.data.sortData) {
+      const data = e.data.sortData;
+      const n = data.vertexCount;
+      if (!Number.isSafeInteger(n) || n < 0 ||
+          !(data.positions instanceof Float32Array) || data.positions.length !== n * 3 ||
+          !(data.motion instanceof Float32Array) || data.motion.length !== n * 9 ||
+          !(data.trbfCenter instanceof Float32Array) || data.trbfCenter.length !== n) {
+        throw new Error('Invalid compact depth sort data');
       }
-      if (!Number.isSafeInteger(vertexCount) || vertexCount < 0 || vertexCount * strideU32 * 4 > texture.byteLength) throw new Error('Invalid worker vertexCount');
-      if (e.data.representation !== undefined && !['stg', 'freetimegs'].includes(e.data.representation)) throw new Error('Unknown worker representation');
-      const kiriv = e.data.precisionVariant === 'kiriv_f32';
-      if (kiriv && strideU32 !== 128) throw new Error('Invalid KiriV runtime stride');
-      positions = new Float32Array(vertexCount * 3);
-      // E5: 同时解出 motion + trbf_center，给 motion-evolved depth sort 用。
-      // 这块解码是 one-shot, 后续每帧 sort 只读这两个数组。
-      motion = new Float32Array(vertexCount * 9);
-      trbfCenter = new Float32Array(vertexCount);
-      const u32view = new Uint32Array(texture.buffer);
-      for (let i = 0; i < vertexCount; i++) {
-        const base = strideU32 * i;
-        positions[3 * i + 0] = texture[base + 0];
-        positions[3 * i + 1] = texture[base + 1];
-        positions[3 * i + 2] = texture[base + 2];
-        if (kiriv) {
-          motion.set(texture.subarray(base + 13, base + 22), 9 * i);
-          trbfCenter[i] = texture[base + 11];
-          continue;
-        }
-        // motion: u32[8..12] = pack_half2x16 of motion_0..motion_8 + pad
-        const m8 = u32view[base + 8], m9 = u32view[base + 9], m10 = u32view[base + 10],
-              m11 = u32view[base + 11], m12 = u32view[base + 12];
-        const mb = 9 * i;
-        motion[mb + 0] = halfBitsToFloat(m8 & 0xFFFF);
-        motion[mb + 1] = halfBitsToFloat(m8 >>> 16);
-        motion[mb + 2] = halfBitsToFloat(m9 & 0xFFFF);
-        motion[mb + 3] = halfBitsToFloat(m9 >>> 16);
-        motion[mb + 4] = halfBitsToFloat(m10 & 0xFFFF);
-        motion[mb + 5] = halfBitsToFloat(m10 >>> 16);
-        motion[mb + 6] = halfBitsToFloat(m11 & 0xFFFF);
-        motion[mb + 7] = halfBitsToFloat(m11 >>> 16);
-        motion[mb + 8] = halfBitsToFloat(m12 & 0xFFFF);
-        // trbf: u32[15] low half = trbf_center, high half = exp(trbf_scale) (not needed for sort)
-        trbfCenter[i] = halfBitsToFloat(u32view[base + 15] & 0xFFFF);
-      }
-      // 一次性扫描判定: motion 是否非零. 3DGS splatv u32[8..15] 全 0, 不必每帧 re-sort.
-      hasMotion = false;
-      for (let k = 0; k < motion.length; k++) {
-        if (motion[k] !== 0) { hasMotion = true; break; }
-      }
+      ({ positions, motion, trbfCenter, vertexCount, hasMotion } = data);
+    } else if (e.data.texture) {
+      ({ positions, motion, trbfCenter, vertexCount, hasMotion } = buildDepthSortData(e.data));
     } else if (e.data.vertexCount) {
       vertexCount = e.data.vertexCount;
     } else if (e.data.enableDebugLogs !== undefined) {
@@ -363,10 +391,10 @@ function createWorker(self, wasmUrl = null, initialSimd = null) {
  */
 export function createDepthWorker() {
   const wasmUrl = new URL('./depth-sort.wasm', import.meta.url).href;
-  const workerCode = `${createSimdSorter.toString()}\n(${createWorker.toString()})(self, ${JSON.stringify(wasmUrl)});`;
+  const workerCode = `${buildDepthSortData.toString()}\n${createSimdSorter.toString()}\n(${createWorker.toString()})(self, ${JSON.stringify(wasmUrl)});`;
   const blob = new Blob([workerCode], { type: 'application/javascript' });
   return new Worker(URL.createObjectURL(blob));
 }
 
 // Public CPU probe API; keep the serialized worker closure declaration plain.
-export { createWorker };
+export { createWorker, buildDepthSortData, postDepthSortData };
