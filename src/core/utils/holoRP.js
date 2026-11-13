@@ -1409,6 +1409,10 @@ export class HoloRP {
       gl.enableVertexAttribArray(attrs.color);
       gl.vertexAttribPointer(attrs.position, 3, gl.FLOAT, false, 24, 0);
       gl.vertexAttribPointer(attrs.color, 3, gl.FLOAT, false, 24, 12);
+      // Attribute divisors are VAO state and can leak from an earlier instanced pass
+      // that reused the same numeric attribute locations. LINES are per-vertex.
+      gl.vertexAttribDivisor(attrs.position, 0);
+      gl.vertexAttribDivisor(attrs.color, 0);
       try {
         gl.drawArrays(gl.LINES, 0, count);
       } catch (err) {
