@@ -4,6 +4,7 @@ import { useSplatLoader } from '../hooks/useSplatLoader';
 import { useFpsCameraControl } from '../hooks/useFpsCameraControl';
 import { useOrbitCameraControl } from '../hooks/useOrbitCameraControl';
 import { loadAndSetupSplatObject } from '../utils/splatObjectLoader';
+import { isPlyUrl, plyRenderType } from '../utils/ftgsPly.js';
 import { loadAndSetupMeshObject } from '../utils/meshLoader';
 import { getViewMatrix, createTransformMatrix, getProjectionMatrix, calculateDynamicFocal, multiply4, getGLErrorName } from '../core/utils/webgl';
 import { Camera } from '../core/utils/Camera';
@@ -21,6 +22,7 @@ export default function HoloEngineRuntime({
   sceneManager, // SceneManager 实例
   camera,
   onLoadComplete,
+  onDownloadProgress,
   onError,
   skipFileCameraInit = true,
   onViewMatrixRefReady = null,
@@ -37,6 +39,7 @@ export default function HoloEngineRuntime({
   depthRange = 30.0, // 深度范围（米），用于调整颜色渐变的最远距离
   depthRangeNear = 10.0, // 近处深度范围（米），用于调整颜色渐变的起始距离
   depthGamma = 1.5, // Gamma 值，用于调整映射曲线的非线性程度
+  depthWritePassEnabled = true, // 与 mesh/点云混合时需要 GS 深度第二遍
   depthOpacityThreshold = 0.13, // 深度写入的像素不透明度阈值（0.0-1.0）
   centerOpacityThreshold = 0.65, // 深度写入的中心点不透明度阈值（0.0-1.0）
   // ``null`` keeps HoloRP's built-in animation; [0, 1] pins 4DGS time.
@@ -46,6 +49,7 @@ export default function HoloEngineRuntime({
   // Opt-in: existing COLMAP/editor consumers retain continuous rendering.
   suspended = false,
   redrawVersion = 0,
+  ssaaFactor = 3,
   showGrid,
   showAxes
 }) {
@@ -112,11 +116,13 @@ export default function HoloEngineRuntime({
     // run with no pipeline and will not rerun for an unchanged prop. Seed
     // every new/recreated pipeline before exposing it to the render loop.
     pipeline.fourDGaussianTimeUser = controlledTime;
+    pipeline.setDepthWritePassEnabled(depthWritePassEnabled);
     pipeline.initAxisGrid(initAxisGridRenderer);
     renderPipelineRef.current = pipeline;
     
     // 创建 Canvas 渲染目标
     const renderTarget = new CanvasRenderTarget(canvasRef.current, gl);
+    renderTarget.setSsaaFactor(ssaaFactor);
     renderTarget.setRenderScale(renderScaleRef.current);
     renderTargetRef.current = renderTarget;
     invalidateRef.current();
@@ -132,6 +138,11 @@ export default function HoloEngineRuntime({
       }
     };
   }, [gl, program, program3DGS, meshProgram, programPointCloud, programLines, uniforms, attributes, uniforms3DGS, attributes3DGS, meshUniforms, meshAttributes, pointCloudUniforms, pointCloudAttributes, linesUniforms, linesAttributes]);
+
+  useEffect(() => {
+    renderTargetRef.current?.setSsaaFactor(ssaaFactor);
+    invalidateRef.current();
+  }, [ssaaFactor]);
 
   // 单独更新 FOV（不重新创建渲染管线）
   // FOV 仅存在 Camera.targetVerticalFOV；HoloRP 用其 projectionMatrix getter
@@ -175,6 +186,13 @@ export default function HoloEngineRuntime({
       renderPipelineRef.current.setDepthGamma(depthGamma);
     }
   }, [depthGamma]);
+
+  // 单独同步开关，不重建管线；初始化时也应用，覆盖 WebGL 延迟就绪。
+  useEffect(() => {
+    if (renderPipelineRef.current) {
+      renderPipelineRef.current.setDepthWritePassEnabled(depthWritePassEnabled);
+    }
+  }, [depthWritePassEnabled]);
 
   // 设置深度写入的不透明度阈值
   useEffect(() => {
@@ -401,10 +419,12 @@ export default function HoloEngineRuntime({
       pipeline.addObject(renderObj);
     }
     
+    renderObj.sortSource = sceneObj;
+
     // 更新渲染对象的资源（如果场景对象已加载）
     if (sceneObj.loaded) {
       // 根据asset的type字段判断类型（优先），如果没有type则根据文件扩展名推断
-      let objType = sceneObj.type;
+      let objType = sceneObj.plyRenderType || sceneObj.type;
       if (!objType) {
         // 向后兼容：根据文件扩展名推断
         if (sceneObj.modelUrl && (sceneObj.modelUrl.endsWith('.obj') || sceneObj.modelUrl.endsWith('.OBJ'))) {
@@ -445,6 +465,8 @@ export default function HoloEngineRuntime({
       } else {
         // 4DGS 对象（默认）
         renderObj.renderType = RenderType['4DGS'];
+        renderObj.ftgsMetadata = sceneObj.ftgsMetadata;
+        for (const key of ['gaussStridePixels', 'precisionVariant', 'representation', 'colorEncoding', 'shDegree', 'opacityFloor', 'kirivHeader', 'gaussianCount', 'textureWidth', 'textureHeight']) renderObj[key] = sceneObj[key];
         renderObj.texture = sceneObj.texture;
         renderObj.indexBuffer = sceneObj.indexBuffer;
         renderObj.vertexCount = sceneObj.vertexCount || 0;
@@ -510,6 +532,17 @@ export default function HoloEngineRuntime({
 
   // 加载所有场景对象
   const { loadSplatFile } = useSplatLoader();
+  const downloadProgressRef = useRef(onDownloadProgress);
+  downloadProgressRef.current = onDownloadProgress;
+  const modelLifetime = useMemo(() => ({ active: false, controllers: new Set() }), [gl, sceneManager]);
+  useEffect(() => {
+    modelLifetime.active = true;
+    return () => {
+      modelLifetime.active = false;
+      for (const controller of modelLifetime.controllers) controller.abort();
+      modelLifetime.controllers.clear();
+    };
+  }, [modelLifetime]);
   
   // 检查所有对象是否真正加载完成
   const checkAllLoaded = useCallback(() => {
@@ -594,10 +627,23 @@ export default function HoloEngineRuntime({
       
       for (const obj of objects) {
         if (obj.loaded || obj.loading) continue;
+        // A reloaded object may now refer to another source format.
+        delete obj.plyRenderType;
+        delete obj.ftgsMetadata;
         
         obj.loading = true;
         loadingRef.current.add(obj.id);
         workerReadyRef.current.set(obj.id, false); // 初始状态：Worker未就绪
+        const controller = new AbortController();
+        modelLifetime.controllers.add(controller);
+        const downloadOptions = {
+          signal: controller.signal,
+          onProgress: value => {
+            if (modelLifetime.active && !controller.signal.aborted) {
+              downloadProgressRef.current?.({ ...value, modelUrl: obj.modelUrl, objectId: obj.id });
+            }
+          },
+        };
         
         try {
           // 根据asset的type字段判断类型（优先），如果没有type则根据文件扩展名推断
@@ -636,20 +682,26 @@ export default function HoloEngineRuntime({
               
               checkAllLoaded();
             }
-          } else if (objType === '3dgs') {
-            // 加载 3DGS PLY 对象
+          } else if (objType === '3dgs' || isPlyUrl(obj.modelUrl)) {
+            // PLY is an input format, not a static render-type guarantee. This
+            // also permits explicitly requested 4dgs + native .ftgs.ply URLs.
             const { loadPlyFile } = await import('../hooks/usePlyLoader');
-            const textureData = await loadPlyFile(obj.modelUrl);
+            const textureData = await loadPlyFile(obj.modelUrl, downloadOptions);
+            if (!modelLifetime.active || controller.signal.aborted) { obj.loading = false; return; }
             
             if (textureData && gl) {
+              obj.plyRenderType = plyRenderType(textureData);
+              obj.ftgsMetadata = textureData.ftgsMetadata;
               const { loadAndSetup3DGSObject } = await import('../utils/ply3dgsLoader');
-              const { worker } = loadAndSetup3DGSObject({
+              const setupPlyObject = obj.plyRenderType === '4dgs' ? loadAndSetupSplatObject : loadAndSetup3DGSObject;
+              const { worker } = setupPlyObject({
                 gl,
                 textureData,
                 targetObject: obj,
                 onFirstDepthSort: (vertexCount) => {
+                  if (!modelLifetime.active) return;
                   workerReadyRef.current.set(obj.id, true);
-                  console.log(`[HoloEngineRuntime] 3DGS Worker 第一次深度排序完成: ${obj.id.substring(0, 8)}... (${vertexCount} 顶点)`);
+                  console.log(`[HoloEngineRuntime] ${obj.plyRenderType === '4dgs' ? 'FTGS 4DGS' : '3DGS'} Worker 第一次深度排序完成: ${obj.id.substring(0, 8)}... (${vertexCount} 顶点)`);
                   // Like 4DGS, publish asynchronous readiness to the existing
                   // render object; no scene/React update is required to draw it.
                   const renderObj = renderPipelineRef.current?.getObject(obj.id);
@@ -661,6 +713,7 @@ export default function HoloEngineRuntime({
                 },
                 onWorkerError: (err) => {
                   console.error(`[HoloEngineRuntime] Worker 错误 (${obj.id}):`, err);
+                  if (modelLifetime.active) onError?.(err);
                 },
                 onWebGLError: (error, errorName) => {
                   console.error(`[HoloEngineRuntime] Worker 消息处理时 WebGL 错误:`, error, errorName);
@@ -672,10 +725,10 @@ export default function HoloEngineRuntime({
               loadingRef.current.delete(obj.id);
               
               // 打印3DGS加载统计信息
-              const sourceVertexCount = textureData.vertices ? textureData.vertices.length : 0;
+              const sourceVertexCount = textureData.gaussianCount ?? (textureData.vertices ? textureData.vertices.length : 0);
               const textureSize = `${textureData.width}x${textureData.height}`;
               const actualVertexCount = obj.vertexCount || 0;
-              console.log(`[HoloEngineRuntime] 3DGS 加载完成: ${obj.id.substring(0, 8)}...`, {
+              console.log(`[HoloEngineRuntime] ${obj.plyRenderType === '4dgs' ? 'FTGS 4DGS' : '3DGS'} 加载完成: ${obj.id.substring(0, 8)}...`, {
                 源文件总点数: sourceVertexCount,
                 实际渲染点数: actualVertexCount,
                 纹理尺寸: textureSize,
@@ -688,35 +741,14 @@ export default function HoloEngineRuntime({
                 syncObjectToPipeline(obj, renderPipelineRef.current, workerReadyRef);
               }
               
-              // 发送初始view矩阵到Worker
-              if (gl && canvasRef.current && renderPipelineRef.current && viewMatrixRef.current && cameraRef.current) {
-                const canvas = canvasRef.current;
-                const canvasWidth = canvas.clientWidth || canvas.width || window.innerWidth;
-                const canvasHeight = canvas.clientHeight || canvas.height || window.innerHeight;
-                const activeCamera = cameraRef.current;
-                
-                // 更新相机的宽高（如果 canvas 尺寸变化）
-                activeCamera.width = canvasWidth;
-                activeCamera.height = canvasHeight;
-                
-                const projectionMatrix = activeCamera.projectionMatrix;
-                const viewMatrix = activeCamera.viewMatrix;
-                const currentModelMatrix = obj.getModelMatrix ? obj.getModelMatrix(createTransformMatrix) : createTransformMatrix(obj.position, obj.rotation.map(deg => (deg * Math.PI) / 180), obj.scale);
-                const viewProj = activeCamera.getViewProjModelMatrix(currentModelMatrix);
-                
-                if (viewProj && Array.isArray(viewProj) && viewProj.length >= 16 && obj.worker) {
-                  obj.worker.postMessage({
-                    view: viewProj,
-                    time: renderPipelineRef.current._resolveFourDGaussianTimeUniform(),
-                  });
-                }
-              }
-              
+              invalidateRef.current();
+
               checkAllLoaded();
             }
           } else {
             // 加载 4DGS splat 对象（默认）
-            const textureData = await loadSplatFile(obj.modelUrl, { color: [0, 0, 0], intensity: 0, tolerance: 0 });
+            const textureData = await loadSplatFile(obj.modelUrl, { color: [0, 0, 0], intensity: 0, tolerance: 0 }, downloadOptions);
+            if (!modelLifetime.active || controller.signal.aborted) { obj.loading = false; return; }
             
             if (textureData && gl) {
               // 使用高度封装的工具函数加载splat对象
@@ -725,6 +757,7 @@ export default function HoloEngineRuntime({
                 textureData,
                 targetObject: obj,
                 onFirstDepthSort: (vertexCount) => {
+                  if (!modelLifetime.active) return;
                   // 第一次深度排序完成时的回调
                   workerReadyRef.current.set(obj.id, true);
                   
@@ -740,6 +773,7 @@ export default function HoloEngineRuntime({
                 },
                 onWorkerError: (err) => {
                   console.error(`[HoloEngineRuntime] Worker 错误 (${obj.id}):`, err);
+                  if (modelLifetime.active) onError?.(err);
                 },
                 onWebGLError: (error, errorName) => {
                   console.error(`[HoloEngineRuntime] Worker 消息处理时 WebGL 错误:`, error, errorName);
@@ -757,28 +791,14 @@ export default function HoloEngineRuntime({
                 syncObjectToPipeline(obj, renderPipelineRef.current, workerReadyRef);
               }
               
-              // 发送初始视图投影矩阵到 Worker（相机相关，由组件自行管理）
-              const canvas = canvasRef.current;
-              const canvasWidth = canvas ? (canvas.clientWidth || canvas.width || window.innerWidth) : window.innerWidth;
-              const canvasHeight = canvas ? (canvas.clientHeight || canvas.height || window.innerHeight) : window.innerHeight;
-              const activeCamera = cameraRef.current || getDefaultCamera();
-              
-              // 更新相机的宽高（如果 canvas 尺寸变化）
-              activeCamera.width = canvasWidth;
-              activeCamera.height = canvasHeight;
-              
-              const modelMatrix = obj.getModelMatrix(createTransformMatrix);
-              const viewProj = activeCamera.getViewProjModelMatrix(modelMatrix);
-              worker.postMessage({
-                view: viewProj,
-                time: renderPipelineRef.current._resolveFourDGaussianTimeUniform(),
-              });
-              
+              invalidateRef.current();
+
               // Worker的第一次深度排序完成后会通过onmessage回调标记为就绪
               // 这里不立即检查，等待Worker返回第一次深度排序结果
             }
           }
         } catch (err) {
+          if (!modelLifetime.active || controller.signal.aborted) { obj.loading = false; return; }
           console.error(`[HoloEngineRuntime] 加载对象 ${obj.id} 失败:`, err);
           obj.loading = false;
           loadingRef.current.delete(obj.id);
@@ -787,6 +807,8 @@ export default function HoloEngineRuntime({
             onError(err);
           }
           checkAllLoaded(); // 即使出错也要检查，避免永远显示loading
+        } finally {
+          modelLifetime.controllers.delete(controller);
         }
       }
       
@@ -805,7 +827,7 @@ export default function HoloEngineRuntime({
         loadCompleteCheckRef.current = null;
       }
     };
-  }, [gl, sceneManager, loadSplatFile, getDefaultCamera, onLoadComplete, onError, sceneVersion, checkAllLoaded]);
+  }, [gl, sceneManager, loadSplatFile, getDefaultCamera, onLoadComplete, onError, sceneVersion, checkAllLoaded, modelLifetime]);
 
   const lastFrameTimeRef = useRef(performance.now());
 
@@ -831,7 +853,7 @@ export default function HoloEngineRuntime({
       if (obj.worker && !observedWorkersRef.current.has(obj.worker)) {
         observedWorkersRef.current.add(obj.worker);
         obj.worker.addEventListener('message', event => {
-          if (!event.data.depthIndex) return;
+          if (!event.data.snapshot && !event.data.sortInvalidated) return;
           renderStatsRef.current.sortResults++;
           invalidateRef.current();
         });
@@ -882,7 +904,7 @@ export default function HoloEngineRuntime({
         // 更新 Worker（用于深度排序）
         if (viewProj && Array.isArray(viewProj) && viewProj.length >= 16) {
           renderStatsRef.current.sortRequests++;
-          worker.postMessage({ view: viewProj, time });
+          // Pipeline already sent the versioned snapshot.
         }
       },
       null, // XR frame（非XR模式）
@@ -927,7 +949,7 @@ export default function HoloEngineRuntime({
     invalidateRef.current();
   }, [suspended, redrawVersion, showGrid, showAxes, controlledTime, targetVerticalFOV,
     meshDebugMode, showDepthVisualization, depthRange, depthRangeNear, depthGamma,
-    depthOpacityThreshold, centerOpacityThreshold]);
+    depthWritePassEnabled, depthOpacityThreshold, centerOpacityThreshold]);
 
 
   // 处理错误
