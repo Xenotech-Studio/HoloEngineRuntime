@@ -104,19 +104,20 @@ export function useSplatLoader() {
     if (chunk) throw new Error('Truncated splatv payload');
   }, []);
 
-  const loadSplatFile = useCallback(async (url, colorFilter = null) => {
+  const loadSplatFile = useCallback(async (url, colorFilter = null, openResponse) => {
     setLoading(true);
     setError(null);
     setVertexCount(0);
     textureRef.current = null;
+    let sourceReader;
     try {
-      const req = await fetch(url, { mode: 'cors', credentials: 'omit' });
+      const req = openResponse ? await openResponse(url) : await fetch(url, { mode: 'cors', credentials: 'omit' });
       if (req.status !== 200) {
         throw new Error(`${req.status} ${req.statusText} - Unable to load ${req.url}`);
       }
       // Peek/replay a fragmented prefix without a second fetch. Legacy keeps its
       // original streaming texture path; v2 is fully validated before publication.
-      const sourceReader = req.body.getReader();
+      sourceReader = req.body.getReader();
       const prefixParts = [];
       let prefixLength = 0;
       while (prefixLength < 8) {
@@ -224,6 +225,10 @@ export function useSplatLoader() {
         }
       };
       await readChunks(legacyReader, [{ size: 8, type: 'magic' }], chunkHandler);
+      // The viewer reports EOF from the same stream used by the parser.
+      if (openResponse) {
+        while (!(await sourceReader.read()).done) { /* drain trailing bytes */ }
+      }
       if (textureRef.current && textureRef.current.data && colorFilter && colorFilter.intensity > 0 && colorFilter.tolerance > 0) {
         applyColorFilter(textureRef.current.data, colorFilter);
       }
@@ -234,6 +239,11 @@ export function useSplatLoader() {
       setError(err);
       setLoading(false);
       throw err;
+    } finally {
+      if (openResponse && sourceReader) {
+        await sourceReader.cancel().catch(() => {});
+        sourceReader.releaseLock();
+      }
     }
   }, [readChunks]);
 

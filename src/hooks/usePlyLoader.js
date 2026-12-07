@@ -176,7 +176,10 @@ export async function loadPlyFile(url) {
   // Content determines temporal representation. A normal PLY returns null and
   // continues through the original static 3DGS decoder below, unchanged.
   const ftgs = parseFtgsPly(arrayBuffer, url);
-  if (ftgs) return ftgs;
+  return ftgs ?? parseStaticPly(arrayBuffer);
+}
+
+export function parseStaticPly(arrayBuffer) {
   const dataView = new DataView(arrayBuffer);
   const textDecoder = new TextDecoder();
   const maxHeaderSize = Math.min(8192, arrayBuffer.byteLength);
