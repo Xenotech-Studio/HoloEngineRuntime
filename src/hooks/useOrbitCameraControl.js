@@ -20,7 +20,8 @@ export function useOrbitCameraControl(
   cameraSpeedMultiplier = 0.5,
   initialOrbitRadius = 15,
   minOrbitRadius = 0.6,
-  enabled = true  // 是否启用此控制模式
+  enabled = true,
+  navigation = null  // 是否启用此控制模式
 ) {
   const activeKeysRef = useRef([]);
   const mouseDownRef = useRef(false);
@@ -143,6 +144,13 @@ export function useOrbitCameraControl(
     }
 
     const camera = cameraRef.current;
+    if (navigation) {
+      const forward = camera.rotation.map(row => row[2]);
+      const distance = Math.max(0.1, distanceRef.current);
+      camera.position = targetRef.current.map((value, i) => value - forward[i] * distance);
+      return camera.viewMatrix;
+    }
+
     const worldUp = worldUpRef.current || camera.worldUp || [0, 1, 0];
     const target = targetRef.current;
     const distance = Math.max(0.1, distanceRef.current);
@@ -196,7 +204,7 @@ export function useOrbitCameraControl(
     camera.worldUp = worldUp;
 
     return camera.viewMatrix;
-  }, [cameraRef, cross, dot, normalize, viewMatrixRef]);
+  }, [cameraRef, cross, dot, normalize, viewMatrixRef, navigation]);
 
   const focusOnTarget = useCallback((target) => {
     if (!cameraRef.current || !Array.isArray(target) || target.length !== 3) {
@@ -268,6 +276,15 @@ export function useOrbitCameraControl(
     ];
     targetRef.current = pivot;
 
+    if (navigation) {
+      camera.rotateNavigation(dYaw, -dPitch);
+      const nextForward = camera.rotation.map(row => row[2]);
+      camera.position = pivot.map((value, i) => value - nextForward[i] * orbitRadius);
+      distanceRef.current = orbitRadius;
+      updateViewMatrix(camera);
+      return;
+    }
+
     // 单一状态源：把朝向分解为「水平方向 + 仰角」，增量与 clamp 都在角度空间进行，
     // 再用与 Camera._buildRotationFromYawPitch 完全相同的公式重建 forward，
     // 位置与朝向由同一组已 clamp 的角度导出——两者在定义上一致，
@@ -314,7 +331,7 @@ export function useOrbitCameraControl(
 
     distanceRef.current = orbitRadius;
     updateViewMatrix(camera);
-  }, [cameraRef, cross, dot, normalize, rotateAroundAxis, updateViewMatrix]);
+  }, [cameraRef, cross, dot, normalize, rotateAroundAxis, updateViewMatrix, navigation]);
 
   // 初始化世界的"上"方向
   useEffect(() => {
@@ -344,6 +361,10 @@ export function useOrbitCameraControl(
     }
   }, [camerasVersion, worldUpPitchAdjust, viewMatrixRef, updateTargetAndDistance]);
 
+  useEffect(() => {
+    if (navigation && enabled) updateTargetAndDistance();
+  }, [enabled, navigation, updateTargetAndDistance]);
+
   // 通知外部有用户输入
   const notifyUserInput = useCallback((hasUserInput = true) => {
     if (onNotifyUserInput && hasUserInput) {
@@ -356,6 +377,8 @@ export function useOrbitCameraControl(
     if (!enabled) return; // 如果未启用，不注册事件监听器
     
     const handleKeyDown = (e) => {
+      if (navigation && (e.defaultPrevented || e.metaKey || e.altKey || e.ctrlKey ||
+        ['+', '=', '-', '_'].includes(e.key))) return;
       const activeElement = document.activeElement;
       if (activeElement && (activeElement.tagName === 'INPUT' || activeElement.tagName === 'TEXTAREA' || activeElement.contentEditable === 'true')) {
         return;
@@ -463,7 +486,7 @@ export function useOrbitCameraControl(
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleBlur);
     };
-  }, [enabled, viewMatrixRef, camerasRef, updateViewMatrix, onCameraChange, notifyUserInput, updateTargetAndDistance]);
+  }, [enabled, viewMatrixRef, camerasRef, updateViewMatrix, onCameraChange, notifyUserInput, updateTargetAndDistance, navigation]);
 
   // 鼠标控制
   useEffect(() => {
@@ -727,28 +750,33 @@ export function useOrbitCameraControl(
     }
 
     const camera = cameraRef.current;
-    const shiftKey = activeKeysRef.current.includes('Shift') || 
-                     activeKeysRef.current.includes('ShiftLeft') || 
-                     activeKeysRef.current.includes('ShiftRight');
+    const viewerInput = navigation?.controls();
+    const keys = navigation?.keys ?? new Set(activeKeysRef.current);
+    const shiftKey = keys.has('Shift') ||
+                     keys.has('ShiftLeft') ||
+                     keys.has('ShiftRight');
 
-    const hasWASD = activeKeysRef.current.includes('KeyA') || 
-                    activeKeysRef.current.includes('KeyD') || 
-                    activeKeysRef.current.includes('KeyW') || 
-                    activeKeysRef.current.includes('KeyS');
-    const hasSpace = activeKeysRef.current.includes('Space');
-    const hasShiftAlt = shiftKey || 
-                        activeKeysRef.current.includes('AltLeft') || 
-                        activeKeysRef.current.includes('AltRight');
-    const hasArrowKeys = activeKeysRef.current.includes('ArrowUp') ||
-                         activeKeysRef.current.includes('ArrowDown') ||
-                         activeKeysRef.current.includes('ArrowLeft') ||
-                         activeKeysRef.current.includes('ArrowRight');
+    const hasWASD = keys.has('KeyA') ||
+                    keys.has('KeyD') ||
+                    keys.has('KeyW') ||
+                    keys.has('KeyS');
+    const hasSpace = keys.has('Space');
+    const hasShiftAlt = viewerInput?.descending ?? (shiftKey || keys.has('AltLeft') || keys.has('AltRight'));
+    const hasArrowKeys = keys.has('ArrowUp') ||
+                         keys.has('ArrowDown') ||
+                         keys.has('ArrowLeft') ||
+                         keys.has('ArrowRight');
     
     if (hasWASD || hasSpace || hasShiftAlt || hasArrowKeys) {
       notifyUserInput(true);
     }
 
-    const speedMultiplier = cameraSpeedMultiplierRef.current;
+    if (viewerInput?.roll && deltaTime) {
+      camera.rollNavigation(viewerInput.roll * deltaTime * Math.PI / 2);
+      updateViewMatrix(camera);
+      notifyUserInput(true);
+    }
+    const speedMultiplier = cameraSpeedMultiplierRef.current * (viewerInput?.speed ?? 1);
     const moveSpeed = speedMultiplier * deltaTime * 60;
     const verticalSpeedMultiplier = 0.5; // 上下移动（空格/Alt）相对水平 WASD 的倍率
     const verticalMoveSpeed = moveSpeed * verticalSpeedMultiplier;
@@ -760,8 +788,8 @@ export function useOrbitCameraControl(
     // W/S：拉近/拉远（同时调整环绕半径，直到阈值）
     const rotation = camera.rotation;
     const forward = normalize([rotation[0][2], rotation[1][2], rotation[2][2]], [0, 0, 1]);
-    const hasW = activeKeysRef.current.includes('KeyW');
-    const hasS = activeKeysRef.current.includes('KeyS');
+    const hasW = keys.has('KeyW');
+    const hasS = keys.has('KeyS');
 
     if (hasW) {
       const delta = [forward[0] * moveSpeed, forward[1] * moveSpeed, forward[2] * moveSpeed];
@@ -799,25 +827,25 @@ export function useOrbitCameraControl(
     }
 
     // A/D：左移/右移
-    if (activeKeysRef.current.includes('KeyA')) {
+    if (keys.has('KeyA')) {
       camera.moveLocal(-moveSpeed, 0, 0);
       moved = true;
     }
-    if (activeKeysRef.current.includes('KeyD')) {
+    if (keys.has('KeyD')) {
       camera.moveLocal(moveSpeed, 0, 0);
       moved = true;
     }
 
     // 空格：上升（使用 verticalMoveSpeed）
     if (hasSpace) {
-      const worldUp = worldUpRef.current || camera.worldUp;
+      const worldUp = navigation ? camera.worldUp : worldUpRef.current || camera.worldUp;
       camera.moveWorld(-worldUp[0] * verticalMoveSpeed, -worldUp[1] * verticalMoveSpeed, -worldUp[2] * verticalMoveSpeed);
       moved = true;
     }
 
     // Shift / Alt：下降（使用 verticalMoveSpeed）
     if (hasShiftAlt) {
-      const worldUp = worldUpRef.current || camera.worldUp;
+      const worldUp = navigation ? camera.worldUp : worldUpRef.current || camera.worldUp;
       camera.moveWorld(worldUp[0] * verticalMoveSpeed, worldUp[1] * verticalMoveSpeed, worldUp[2] * verticalMoveSpeed);
       moved = true;
     }
@@ -829,7 +857,7 @@ export function useOrbitCameraControl(
         afterPos[1] - beforePos[1],
         afterPos[2] - beforePos[2],
       ];
-      targetRef.current = [
+      targetRef.current = navigation ? afterPos.map((value, i) => value + forward[i] * distanceRef.current) : [
         targetRef.current[0] + delta[0],
         targetRef.current[1] + delta[1],
         targetRef.current[2] + delta[2],
@@ -842,7 +870,7 @@ export function useOrbitCameraControl(
       const newViewMatrix = computeViewMatrix();
       updateViewMatrix(newViewMatrix);
     }
-  }, [enabled, cameraRef, updateViewMatrix, notifyUserInput, computeViewMatrix, cameraSpeedMultiplier]);
+  }, [enabled, cameraRef, updateViewMatrix, notifyUserInput, computeViewMatrix, cameraSpeedMultiplier, navigation]);
 
   return {
     updateCameraFromInput,

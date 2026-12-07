@@ -96,6 +96,7 @@ async function hook(source) {
   source=source.replace("import { useRef, useState, useCallback } from 'react';",
     'const useRef=(current)=>({current}); const useState=()=>[null,()=>{}]; const useCallback=f=>f;');
   source=source.replace("'../utils/kiriv'",JSON.stringify(new URL('../src/utils/kiriv.js',import.meta.url).href));
+  source=source.replace("'../utils/modelDownload.js'",JSON.stringify(new URL('../src/utils/modelDownload.js',import.meta.url).href));
   return (await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)).useSplatLoader();
 }
 async function loadBytes(loader, bytes, fragmented=false) {

@@ -561,7 +561,6 @@ export class HoloRP {
 
     this._frameSnapshots = new Map();
     this._frameTargetTime = this._resolveFourDGaussianTimeUniform();
-    this._singleView = views.length === 1;
 
     // 为每个视图渲染
     for (const viewInfo of views) {
@@ -947,15 +946,11 @@ export class HoloRP {
           if (onUpdateWorker) onUpdateWorker(obj.id, obj.worker, snapshot.viewProj, snapshot.time);
         }
       }
-      const accepted = sortOwner.acceptedSort?.snapshot;
-      // Canvas draws the complete accepted version. XR retains per-eye camera
-      // matrices; both eyes share the single first-eye sorting request.
-      const draw = this._singleView && accepted ? accepted : snapshot;
-      if (uniforms.view) gl.uniformMatrix4fv(uniforms.view, false, this._singleView ? draw.view : viewMatrix);
-      if (uniforms.projection) gl.uniformMatrix4fv(uniforms.projection, false, this._singleView ? draw.projection : projectionMatrix);
-      if (uniforms.time && is4DGS) gl.uniform1f(uniforms.time, accepted?.time ?? snapshot.time);
-      if (uniforms.focal) gl.uniform2f(uniforms.focal, this._singleView ? draw.fx : viewInfo.fx, this._singleView ? draw.fy : viewInfo.fy);
-      if (uniforms.viewport) gl.uniform2f(uniforms.viewport, this._singleView ? draw.width : viewInfo.viewport.width, this._singleView ? draw.height : viewInfo.viewport.height);
+      // Camera uniforms above belong to this view, just like the axes and
+      // other geometry. Only the animation time follows the uploaded order.
+      if (uniforms.time && is4DGS) {
+        gl.uniform1f(uniforms.time, sortOwner.acceptedSort?.snapshot.time ?? snapshot.time);
+      }
       const stencilValue = i + 1;
       
       gl.stencilFunc(gl.ALWAYS, stencilValue, 0xFF);
@@ -975,7 +970,7 @@ export class HoloRP {
       gl.depthFunc(gl.LEQUAL);
       gl.depthMask(false);
       // 两遍共享上面提交的快照；绘制不再生成 time 或发送排序请求。
-      this._renderSplat(obj, draw.model, program, uniforms, attributes, is4DGS);
+      this._renderSplat(obj, snapshot.model, program, uniforms, attributes, is4DGS);
 
       // 第二遍为与 mesh/点云混合提供 GS 深度；首页仅有单个 GS，可省去此遍。
       if (this.depthWritePassEnabled) {
@@ -984,7 +979,7 @@ export class HoloRP {
         }
         gl.depthFunc(gl.LEQUAL);
         gl.depthMask(true);
-        this._renderSplat(obj, draw.model, program, uniforms, attributes, is4DGS);
+        this._renderSplat(obj, snapshot.model, program, uniforms, attributes, is4DGS);
       }
       // 保持退出时的深度写入状态，供后续绘制和下一帧清屏使用。
       gl.depthMask(true);
