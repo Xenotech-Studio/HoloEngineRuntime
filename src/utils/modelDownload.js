@@ -62,7 +62,8 @@ async function claimRepair(url, refresh, signal) {
   };
 }
 
-export async function openModelDownload(url, { signal, onProgress, refresh } = {}) {
+export async function openModelDownload(url, options) {
+  const { signal, onProgress, refresh } = options ?? {};
   let loadedBytes = 0, totalBytes = null, lastReport = -Infinity, ended = false;
   const emit = (phase, force = false) => {
     const now = performance.now();

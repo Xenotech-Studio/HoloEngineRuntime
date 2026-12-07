@@ -39,7 +39,11 @@ test('native PLY retains same-origin proxy authentication and signed URL',async(
     assert.equal(options.cache,'no-cache');
     return new Response(fixture());
   };
-  try { assert.equal((await loadPlyFile(signed)).sourceFormat,'ftgs.ply'); }
+  try {
+    for (const options of [undefined, null]) {
+      assert.equal((await loadPlyFile(signed, options)).sourceFormat,'ftgs.ply');
+    }
+  }
   finally { globalThis.fetch=saved; }
 });
 
