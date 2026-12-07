@@ -30,6 +30,19 @@ async function load(bytes,sourceUrl=url,loader=loadPlyFile) {
   try { return await loader(sourceUrl); } finally { globalThis.fetch=saved; }
 }
 
+test('native PLY retains same-origin proxy authentication and signed URL',async()=>{
+  const saved=globalThis.fetch;
+  const signed=url+'?token=opaque';
+  globalThis.fetch=async(actual,options)=>{
+    assert.equal(actual,signed);
+    assert.equal(options.credentials,'same-origin');
+    assert.equal(options.cache,'no-cache');
+    return new Response(fixture());
+  };
+  try { assert.equal((await loadPlyFile(signed)).sourceFormat,'ftgs.ply'); }
+  finally { globalThis.fetch=saved; }
+});
+
 test('native FTGS comments/fields become temporal 4D with complete channel-major SH',async()=>{
   const t=await load(fixture());
   assert.equal(t.sourceFormat,'ftgs.ply'); assert.equal(plyRenderType(t),'4dgs');
@@ -191,6 +204,8 @@ test('actual component load/sync callbacks select 4D by PLY content and reuse co
     };
     const camera={projectionMatrix:identity,viewMatrix:identity,getViewProjModelMatrix:()=>identity};
     const env={gl:{},sceneManager:{getAllObjects:()=>[object]},sceneVersion:1,lastSceneVersionRef:{current:1},
+      modelLifetime:{active:true,controllers:new Set()},downloadProgressRef:{current:()=>{}},
+      modelRefresh:null,
       workerReadyRef:{current:new Map()},loadingRef:{current:new Set()},renderPipelineRef:{current:pipeline},
       canvasRef:{current:{clientWidth:1280,clientHeight:720}},viewMatrixRef:{current:identity},cameraRef:{current:camera},
       checkAllLoaded:()=>{},onError:e=>errors.push(e),createTransformMatrix,syncObjectToPipeline:sync,
@@ -222,6 +237,22 @@ test('actual component load/sync callbacks select 4D by PLY content and reuse co
     }
     if(temporal) {assert.equal(objects.get('fixture').representation,'freetimegs');assert.equal(objects.get('fixture').ftgsMetadata.time_units,'normalized');}
     else if(temporal===null) assert.equal(calls[0],'splat-loader');
+    if(temporal) {
+      // An old parser result must not allocate GPU objects or report failure
+      // after its scene has been replaced, even if it ignores cancellation.
+      object.loaded=false;object.loading=false;
+      let resolveOld;
+      env.plyModule={loadPlyFile:()=>new Promise(resolve=>{resolveOld=resolve;})};
+      const oldLoad=new Function(...Object.keys(env),`return ${loadCode}`)(...Object.values(env))();
+      while(!resolveOld) await Promise.resolve();
+      const before=calls.length;
+      env.modelLifetime.active=false;
+      for(const controller of env.modelLifetime.controllers) controller.abort();
+      resolveOld({});await oldLoad;
+      assert.equal(calls.length,before,'late decode cannot install a worker or texture');
+      assert.equal(object.loaded,false);assert.equal(object.loading,false);
+      assert.equal(env.modelLifetime.controllers.size,0);assert.deepEqual(errors,[]);
+    }
   }
 });
 

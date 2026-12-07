@@ -112,15 +112,15 @@ export function useSplatLoader() {
     textureRef.current = null;
     const openResponse = typeof optionsOrOpenResponse === 'function' ? optionsOrOpenResponse : null;
     const downloadOptions =
-      optionsOrOpenResponse && typeof optionsOrOpenResponse === 'object' ? optionsOrOpenResponse : null;
+      openResponse ? null : optionsOrOpenResponse;
     let sourceReader;
     let download = null;
     try {
-      if (downloadOptions) {
+      if (!openResponse) {
         download = await openModelDownload(url, downloadOptions);
         sourceReader = download.reader;
       } else {
-        const req = openResponse ? await openResponse(url) : await fetch(url, { mode: 'cors', credentials: 'omit' });
+        const req = await openResponse(url);
         if (req.status !== 200) {
           throw new Error(`${req.status} ${req.statusText} - Unable to load ${req.url}`);
         }
@@ -236,7 +236,9 @@ export function useSplatLoader() {
       };
       await readChunks(legacyReader, [{ size: 8, type: 'magic' }], chunkHandler);
       // The viewer reports EOF from the same stream used by the parser.
-      if (openResponse || download) {
+      if (download) {
+        await download.finish();
+      } else {
         while (!(await sourceReader.read()).done) { /* drain trailing bytes */ }
       }
       if (textureRef.current && textureRef.current.data && colorFilter && colorFilter.intensity > 0 && colorFilter.tolerance > 0) {

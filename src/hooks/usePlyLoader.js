@@ -170,18 +170,12 @@ function convertPlyToTextureData(vertices, header) {
  * representation=freetimegs, gaussianCount, ftgsMetadata and float 4D/SH data.
  */
 export async function loadPlyFile(url, options) {
+  const download = await openModelDownload(url, options);
   let arrayBuffer;
-  if (options && typeof options === 'object') {
-    const download = await openModelDownload(url, options);
-    try {
-      arrayBuffer = await download.arrayBuffer();
-    } finally {
-      await download.close();
-    }
-  } else {
-    const response = await fetch(url, { mode: 'cors', credentials: 'omit' });
-    if (!response.ok) throw new Error(`${response.status} ${response.statusText} - Unable to load ${url}`);
-    arrayBuffer = await response.arrayBuffer();
+  try {
+    arrayBuffer = await download.arrayBuffer();
+  } finally {
+    await download.close();
   }
   // Content determines temporal representation. A normal PLY returns null and
   // continues through the original static 3DGS decoder below, unchanged.
