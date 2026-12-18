@@ -31,6 +31,13 @@ export const vertexShaderSource = `
   uniform bool u_kirivSH;
   uniform int u_kirivSHDegree;
   uniform float u_kirivOpacityFloor;
+  uniform bool u_k4d;
+  uniform float u_k4dTimeStart;
+  uniform float u_k4dTimeSpan;
+  uniform int u_k4dCullMode;
+  uniform float u_k4dCullThreshold;
+  uniform int u_k4dColorClamp;
+  uniform bool u_k4dDepthFade;
 
   in vec2 position;
   in int index;
@@ -71,7 +78,14 @@ export const vertexShaderSource = `
           if (j>=n) break;
           rgb += b[j]*vec3(kv(uint(26+j)), kv(uint(26+n+j)), kv(uint(26+2*n+j)));
       }
+      if (u_k4d) return rgb;
       return max(rgb, vec3(0.0));
+  }
+
+  vec3 applyK4DColorClamp(vec3 rgb) {
+      if (u_k4dColorClamp == 1) return max(rgb, vec3(0.0));
+      if (u_k4dColorClamp == 2) return clamp(rgb, vec3(0.0), vec3(1.0));
+      return rgb;
   }
 
   void main () {
@@ -80,15 +94,24 @@ export const vertexShaderSource = `
 
       uvec4 motion1 = fetch_u_texture(uint(index), 3u, (1u << uint(u_strideColShift)));
       vec2 trbf = u_kiriv ? vec2(kv(11u), kv(12u)) : unpackHalf2x16(motion1.w);
-      float dt = time - trbf.x;
+      float evalTime = u_k4d ? (u_k4dTimeStart + time * u_k4dTimeSpan) : time;
+      float dt = evalTime - trbf.x;
 
       // Use x*x instead of pow(x, 2.0) -- some ANGLE/Metal/driver implementations of pow
       // hit a 0^positive edge case that produces NaN, which then cascades through topacity
       // and breaks alpha blending for gaussians whose trbf_center happens to equal time.
       float dtOverScale = dt / trbf.y;
-      float topacity = exp(-(dtOverScale * dtOverScale));
-      // FTGS uses its full temporal envelope and opacity floor, without STG culling.
-      if (!u_freetimegs) {
+      float marginalT = exp(-(dtOverScale * dtOverScale));
+      float gate = u_k4d ? kv(74u) : 0.0;
+      float topacity = u_k4d ? (gate + (1.0 - gate) * marginalT) : marginalT;
+      if (u_k4d) {
+          if (u_k4dCullMode == 1 && marginalT <= u_k4dCullThreshold) return;
+          if (u_k4dCullMode == 2) {
+              float topacityCull = mix(1.0, topacity, scaleT);
+              if (topacityCull < u_k4dCullThreshold) return;
+          }
+      } else if (!u_freetimegs) {
+          // FTGS uses its full temporal envelope and opacity floor, without STG culling.
           float topacityCull = mix(1.0, topacity, scaleT);
           if (topacityCull < motionAlphaCutoff) return;
       }
@@ -104,7 +127,7 @@ export const vertexShaderSource = `
       if (u_kiriv) {
           tpos = vec3(kv(13u), kv(14u), kv(15u))*dt;
           trot = vec4(0.0);
-          if (!u_freetimegs) {
+          if (u_k4d || !u_freetimegs) {
               tpos += vec3(kv(16u), kv(17u), kv(18u))*dt*dt + vec3(kv(19u), kv(20u), kv(21u))*dt*dt*dt;
               trot = vec4(kv(22u), kv(23u), kv(24u), kv(25u))*dt;
           }
@@ -132,7 +155,11 @@ export const vertexShaderSource = `
 
       if (u_kiriv) {
           vec3 color = kirivColor(uintBitsToFloat(static0.xyz) + tpos);
-          if (u_freetimegs) {
+          if (u_k4d) {
+              color = applyK4DColorClamp(color);
+              float alphaK4D = max(mix(1.0, kv(10u), scaleT) * topacityEff, u_kirivOpacityFloor);
+              vColor = (u_k4dDepthFade ? depthEff : 1.0) * vec4(color, alphaK4D);
+          } else if (u_freetimegs) {
               vColor = vec4(color, max(kv(10u)*topacity, u_kirivOpacityFloor));
           } else {
               vColor = depthEff * vec4(color, mix(1.0, kv(10u), scaleT)*topacityEff);

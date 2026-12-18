@@ -476,7 +476,7 @@ export default function HoloEngineRuntime({
         // 4DGS 对象（默认）
         renderObj.renderType = RenderType['4DGS'];
         renderObj.ftgsMetadata = sceneObj.ftgsMetadata;
-        for (const key of ['gaussStridePixels', 'precisionVariant', 'representation', 'colorEncoding', 'shDegree', 'opacityFloor', 'kirivHeader', 'gaussianCount', 'textureWidth', 'textureHeight']) renderObj[key] = sceneObj[key];
+        for (const key of ['gaussStridePixels', 'precisionVariant', 'representation', 'sourceFormat', 'colorEncoding', 'shDegree', 'opacityFloor', 'kirivHeader', 'k4dHeader', 'k4dTimeStart', 'k4dTimeSpan', 'k4dCullMode', 'k4dCullThreshold', 'k4dColorClamp', 'k4dDepthFade', 'quadTailSigma', 'gaussianCount', 'textureWidth', 'textureHeight']) renderObj[key] = sceneObj[key];
         renderObj.texture = sceneObj.texture;
         renderObj.indexBuffer = sceneObj.indexBuffer;
         renderObj.vertexCount = sceneObj.vertexCount || 0;

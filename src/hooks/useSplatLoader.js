@@ -1,5 +1,5 @@
 import { useRef, useState, useCallback } from 'react';
-import { KIRIV_MAGIC, LEGACY_MAGIC, parseKiriV, validateLegacyChunk } from '../utils/kiriv';
+import { KIRIV_MAGIC, LEGACY_MAGIC, K4D_MAGIC, parseKiriV, parseK4D, validateLegacyChunk } from '../utils/kiriv';
 import { openModelDownload } from '../utils/modelDownload.js';
 
 /**
@@ -161,7 +161,30 @@ export function useSplatLoader() {
         setLoading(false);
         return texture;
       }
-      if (magic !== LEGACY_MAGIC) throw new Error('Unknown splatv/KiriV magic');
+      if (magic === K4D_MAGIC) {
+        const parts = [prefetched];
+        let total = prefetched.length;
+        while (true) {
+          const { done, value } = await sourceReader.read();
+          if (done) break;
+          total += value.length;
+          if (!Number.isSafeInteger(total)) throw new Error('K4D: input byte count exceeds safe integer range');
+          parts.push(value);
+        }
+        if (download) await download.finish();
+        const bytes = new Uint8Array(total);
+        let at = 0;
+        for (const part of parts) { bytes.set(part, at); at += part.length; }
+        const texture = parseK4D(bytes);
+        if (colorFilter?.intensity > 0 && colorFilter?.tolerance > 0) {
+          throw new Error('K4D: legacy packed-color filter is unsupported for float/SH color');
+        }
+        textureRef.current = texture;
+        setVertexCount(texture.gaussianCount);
+        setLoading(false);
+        return texture;
+      }
+      if (magic !== LEGACY_MAGIC) throw new Error('Unknown splatv/KiriV/K4D magic');
       let replayed = false;
       const legacyReader = { read: () => {
         if (!replayed) { replayed = true; return Promise.resolve({ done: false, value: prefetched }); }

@@ -1,4 +1,5 @@
 /** KiriV v2 CPU reader. File contract: ../../docs/kiriv-format.md. No GPU required. */
+export { K4D_MAGIC, parseK4D } from './k4d.js';
 export const KIRIV_MAGIC = 0x3256524b;
 export const LEGACY_MAGIC = 0x674b;
 export const KIRIV_LAYOUTS = Object.freeze({ preview: 56, standard: 64, high: 128, native: null });

@@ -410,9 +410,9 @@ export class HoloRP {
     this.depthGamma = gamma !== undefined && gamma !== null ? Math.max(0.1, Math.min(5.0, gamma)) : 1.5;
   }
 
-  /** Tail radius in vPosition units, capped at the existing 2-sigma quad. */
+  /** Tail radius in vPosition units (default 2-sigma, up to 4-sigma for K4D parity). */
   setQuadTailSigma(sigma) {
-    this.quadTailSigma = Number.isFinite(sigma) && sigma > 0 ? Math.min(2, sigma) : 2;
+    this.quadTailSigma = Number.isFinite(sigma) && sigma > 0 ? Math.min(4, sigma) : 2;
   }
 
   /** 4D temporal opacity cutoff, independent of center/depth opacity thresholds. */
@@ -1027,15 +1027,28 @@ export class HoloRP {
       // textureSize in the shader, never the file's declared dimensions.
       if (is4DGS) {
         const kiriv = obj.precisionVariant === 'kiriv_f32';
+        const isK4D = obj.sourceFormat === 'k4d' || obj.representation === 'k4d';
         const strideP = kiriv ? 32 : obj.gaussStridePixels === 8 ? 8 : 4;
         const useHp = obj.precisionVariant === 'hp_scale_rot';
         for (const [name, value] of Object.entries({ kiriv: kiriv ? 1 : 0,
           freetimegs: kiriv && obj.representation === 'freetimegs' ? 1 : 0,
           kirivSH: kiriv && obj.colorEncoding === 'sh' ? 1 : 0,
-          kirivSHDegree: kiriv ? obj.shDegree : 0 })) {
+          kirivSHDegree: kiriv ? obj.shDegree : 0,
+          k4d: isK4D ? 1 : 0,
+          k4dCullMode: isK4D ? (obj.k4dCullMode ?? 0) : 0,
+          k4dColorClamp: isK4D ? (obj.k4dColorClamp ?? 1) : 1,
+          k4dDepthFade: isK4D && obj.k4dDepthFade ? 1 : 0 })) {
           if (activeUniforms[name] !== undefined && activeUniforms[name] !== null) gl.uniform1i(activeUniforms[name], value);
         }
-        if (activeUniforms.kirivOpacityFloor !== undefined && activeUniforms.kirivOpacityFloor !== null) gl.uniform1f(activeUniforms.kirivOpacityFloor, kiriv ? obj.opacityFloor : 0);
+        if (activeUniforms.kirivOpacityFloor !== undefined && activeUniforms.kirivOpacityFloor !== null) gl.uniform1f(activeUniforms.kirivOpacityFloor, kiriv ? (obj.opacityFloor ?? 0) : 0);
+        if (activeUniforms.k4dTimeStart !== undefined && activeUniforms.k4dTimeStart !== null) gl.uniform1f(activeUniforms.k4dTimeStart, isK4D ? (obj.k4dTimeStart ?? 0) : 0);
+        if (activeUniforms.k4dTimeSpan !== undefined && activeUniforms.k4dTimeSpan !== null) gl.uniform1f(activeUniforms.k4dTimeSpan, isK4D ? (obj.k4dTimeSpan ?? 1) : 1);
+        if (activeUniforms.k4dCullThreshold !== undefined && activeUniforms.k4dCullThreshold !== null) gl.uniform1f(activeUniforms.k4dCullThreshold, isK4D ? (obj.k4dCullThreshold ?? 0) : 0);
+        if (isK4D && Number.isFinite(obj.quadTailSigma) && obj.quadTailSigma > 0 && activeUniforms.quadTailSigma !== undefined && activeUniforms.quadTailSigma !== null) {
+          gl.uniform1f(activeUniforms.quadTailSigma, Math.min(4, obj.quadTailSigma));
+        } else if (activeUniforms.quadTailSigma !== undefined && activeUniforms.quadTailSigma !== null) {
+          gl.uniform1f(activeUniforms.quadTailSigma, this.quadTailSigma);
+        }
         if (activeUniforms.strideColShift !== undefined && activeUniforms.strideColShift !== null) {
           gl.uniform1i(activeUniforms.strideColShift, Math.log2(strideP));
         }
