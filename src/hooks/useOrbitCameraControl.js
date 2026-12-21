@@ -20,7 +20,8 @@ export function useOrbitCameraControl(
   cameraSpeedMultiplier = 0.5,
   initialOrbitRadius = 15,
   minOrbitRadius = 0.6,
-  enabled = true  // 是否启用此控制模式
+  enabled = true,  // 是否启用此控制模式
+  surfaceOnly = false
 ) {
   const activeKeysRef = useRef([]);
   const mouseDownRef = useRef(false);
@@ -318,6 +319,7 @@ export function useOrbitCameraControl(
 
   // 初始化世界的"上"方向
   useEffect(() => {
+    if (surfaceOnly && !enabled) return;
     if (camerasRef.current && camerasRef.current.length > 0) {
       const initialCamIndex = camerasRef.current.length >= 3 ? 1 : 0;
       const initialCam = camerasRef.current[initialCamIndex];
@@ -342,7 +344,7 @@ export function useOrbitCameraControl(
         updateTargetAndDistance();
       }
     }
-  }, [camerasVersion, worldUpPitchAdjust, viewMatrixRef, updateTargetAndDistance]);
+  }, [camerasVersion, worldUpPitchAdjust, viewMatrixRef, updateTargetAndDistance, surfaceOnly, enabled]);
 
   // 通知外部有用户输入
   const notifyUserInput = useCallback((hasUserInput = true) => {
@@ -556,6 +558,7 @@ export function useOrbitCameraControl(
     };
 
     const handleMouseUp = (e) => {
+      if (surfaceOnly && !mouseDownRef.current) return;
       if (disableLeftMouseButton && e.button === 0) {
         return;
       }
@@ -584,7 +587,7 @@ export function useOrbitCameraControl(
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [enabled, canvasRef, viewMatrixRef, updateViewMatrix, notifyUserInput, applyOrbitRotation, disableLeftMouseButton]);
+  }, [enabled, canvasRef, viewMatrixRef, updateViewMatrix, notifyUserInput, applyOrbitRotation, disableLeftMouseButton, surfaceOnly]);
 
   // 滚轮控制（缩放）
   useEffect(() => {
@@ -613,12 +616,10 @@ export function useOrbitCameraControl(
       updateViewMatrix(newViewMatrix);
     };
 
-    window.addEventListener('wheel', handleWheel, { passive: false });
-
-    return () => {
-      window.removeEventListener('wheel', handleWheel);
-    };
-  }, [enabled, viewMatrixRef, updateViewMatrix, notifyUserInput, computeViewMatrix]);
+    const wheelSurface = surfaceOnly ? canvasRef.current : window;
+    wheelSurface?.addEventListener('wheel', handleWheel, { passive: false });
+    return () => wheelSurface?.removeEventListener('wheel', handleWheel);
+  }, [enabled, viewMatrixRef, updateViewMatrix, notifyUserInput, computeViewMatrix, canvasRef, surfaceOnly]);
 
   // 触摸控制
   useEffect(() => {
