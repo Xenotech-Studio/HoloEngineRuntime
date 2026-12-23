@@ -176,6 +176,7 @@ export function useWebGL(canvasRef, options = {}) {
         view: glContext.getUniformLocation(shaderProgramLines, 'view'),
         model: glContext.getUniformLocation(shaderProgramLines, 'model'),
         alpha: glContext.getUniformLocation(shaderProgramLines, 'alpha'),
+        depthBias: glContext.getUniformLocation(shaderProgramLines, 'depthBias'),
       };
       linesAttributesRef.current = {
         position: glContext.getAttribLocation(shaderProgramLines, 'position'),

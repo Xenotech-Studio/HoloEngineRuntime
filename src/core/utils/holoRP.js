@@ -72,6 +72,8 @@ export class RenderableObject {
     this.positionBuffer = null;   // WebGLBuffer (position x,y,z) - 用于LINES
     this.colorBuffer = null;      // WebGLBuffer (color r,g,b) - 用于LINES
     this.linesVertexCount = 0;    // 顶点数（线段数 * 2）
+    this.renderBeforePointCloud = false; // 是否在点云之前绘制（如 3D 轨迹线，使同位置点云优先遮挡轨迹）
+    this.depthBias = 0.0;         // 相机视线方向相对深度偏移（>=0，仅 LINES 生效，避免同位置点/线 z-fighting）
 
     // POINT_CLOUD 相关资源（每点 xyz + rgb，instanced quad）
     this.pointPositionBuffer = null;  // WebGLBuffer (N × x,y,z)
@@ -634,7 +636,8 @@ export class HoloRP {
       
       const gsObjects = [];  // 4DGS和3DGS对象
       const meshObjects = [];
-      const lineObjects = [];
+      const prePointLineObjects = [];
+      const postPointLineObjects = [];
       const pointCloudObjects = [];
 
       for (const obj of objects) {
@@ -643,7 +646,11 @@ export class HoloRP {
         } else if (obj.renderType === RenderType.MESH) {
           meshObjects.push(obj);
         } else if (obj.renderType === RenderType.LINES) {
-          lineObjects.push(obj);
+          if (obj.renderBeforePointCloud === true) {
+            prePointLineObjects.push(obj);
+          } else {
+            postPointLineObjects.push(obj);
+          }
         } else if (obj.renderType === RenderType.POINT_CLOUD) {
           pointCloudObjects.push(obj);
         }
@@ -744,6 +751,12 @@ export class HoloRP {
         }
       }
 
+      // 绘制需在点云之前的 LINES 对象（如 3D 轨迹线：写入真实深度以保留前景遮挡远景，
+      // 并在同位置深度相等/微小偏移时由后绘制的点云优先遮盖）
+      if (prePointLineObjects.length > 0 && this.linesProgram && this.linesUniforms) {
+        this._renderLines(prePointLineObjects, viewMatrix, projectionMatrix);
+      }
+
       // 渲染点云（纯色 quad，无混合，在 4DGS/3DGS 之前）
       if (pointCloudObjects.length > 0 && this.pointCloudProgram && this.pointCloudUniforms) {
         this._renderPointCloud(pointCloudObjects, viewMatrix, projectionMatrix, viewInfo);
@@ -766,9 +779,9 @@ export class HoloRP {
           this.splat3DGSProgram, this.splat3DGSUniforms, this.splat3DGSAttributes, viewInfo, false);
       }
 
-      // 绘制 LINES 对象（相机锥体、连线等）
-      if (lineObjects.length > 0 && this.linesProgram && this.linesUniforms) {
-        this._renderLines(lineObjects, viewMatrix, projectionMatrix);
+      // 绘制 LINES 对象（相机锥体、匹配连线等）
+      if (postPointLineObjects.length > 0 && this.linesProgram && this.linesUniforms) {
+        this._renderLines(postPointLineObjects, viewMatrix, projectionMatrix);
       }
 
       // 绘制坐标轴和网格（如果启用）- 只在第一个视图绘制（避免重复）
@@ -1366,22 +1379,6 @@ export class HoloRP {
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(true);
-    
-    // 检查是否需要启用混合（如果有 alpha < 1.0 的对象）
-    let needsBlend = false;
-    for (const obj of objects) {
-      if (obj.isReady() && obj.alpha !== undefined && obj.alpha < 1.0) {
-        needsBlend = true;
-        break;
-      }
-    }
-    
-    if (needsBlend) {
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    } else {
-      gl.disable(gl.BLEND);
-    }
 
     if (uniforms.projection && projectionMatrix) {
       gl.uniformMatrix4fv(uniforms.projection, false, projectionMatrix);
@@ -1404,13 +1401,26 @@ export class HoloRP {
         continue;
       }
 
+      const alpha = typeof obj.alpha === 'number' && Number.isFinite(obj.alpha) ? obj.alpha : 1.0;
+      if (alpha < 1.0) {
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      } else {
+        gl.disable(gl.BLEND);
+      }
+
       const model = obj.getModelMatrix();
       if (uniforms.model) {
         gl.uniformMatrix4fv(uniforms.model, false, model);
       }
       if (uniforms.alpha !== null && uniforms.alpha !== undefined) {
-        const alpha = obj.alpha !== undefined ? obj.alpha : 1.0;
         gl.uniform1f(uniforms.alpha, alpha);
+      }
+      if (uniforms.depthBias !== null && uniforms.depthBias !== undefined) {
+        const bias = typeof obj.depthBias === 'number' && Number.isFinite(obj.depthBias) && obj.depthBias > 0
+          ? obj.depthBias
+          : 0.0;
+        gl.uniform1f(uniforms.depthBias, bias);
       }
 
       gl.enableVertexAttribArray(attrs.position);
