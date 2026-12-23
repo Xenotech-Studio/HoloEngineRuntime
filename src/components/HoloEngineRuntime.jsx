@@ -6,7 +6,8 @@ import { useOrbitCameraControl } from '../hooks/useOrbitCameraControl';
 import { loadAndSetupSplatObject } from '../utils/splatObjectLoader';
 import { isPlyUrl, plyRenderType } from '../utils/ftgsPly.js';
 import { loadAndSetupMeshObject } from '../utils/meshLoader';
-import { getViewMatrix, createTransformMatrix, getProjectionMatrix, calculateDynamicFocal, multiply4, getGLErrorName } from '../core/utils/webgl';
+import { getViewMatrix, createTransformMatrix, getProjectionMatrix, calculateDynamicFocal, multiply4, invert4, getGLErrorName } from '../core/utils/webgl';
+import { clientPointToRay, transformPointByMatrix, transformRayByMatrix } from '../utils/raycasting';
 import { Camera } from '../core/utils/Camera';
 import { initAxisGridRenderer } from '../core/utils/axisGridRenderer';
 import { SceneManager } from '../utils/sceneManager';
@@ -393,9 +394,14 @@ export default function HoloEngineRuntime({
   
   const { updateCameraFromInput } = isOrbitMode ? orbitControls : fpsControls;
   // Input hooks close over embedder callbacks. Their identity can change on
-  // an unrelated React update; that must not restart a suspended RAF loop.
+  // an unrelated React update; that must not restart a suspended RAF loop or
+  // churn DOM event listeners / in-flight worker pick tokens.
   const cameraInputRef = useRef(updateCameraFromInput);
-  useLayoutEffect(() => { cameraInputRef.current = updateCameraFromInput; }, [updateCameraFromInput]);
+  const orbitControlsRef = useRef(orbitControls);
+  useLayoutEffect(() => {
+    cameraInputRef.current = updateCameraFromInput;
+    orbitControlsRef.current = orbitControls;
+  }, [updateCameraFromInput, orbitControls]);
 
   // Embedders that need to persist a portable orbit view receive refs rather
   // than a second camera implementation.  The refs remain owned by the
@@ -408,8 +414,102 @@ export default function HoloEngineRuntime({
       orbitTargetRef: orbitControls.orbitTargetRef,
       orbitDistanceRef: orbitControls.orbitDistanceRef,
       orbitTargetDistanceRef: orbitControls.orbitTargetDistanceRef,
+      focusOnTarget: (...args) => orbitControlsRef.current?.focusOnTarget?.(...args),
+      cancelFocusTransition: (...args) => orbitControlsRef.current?.cancelFocusTransition?.(...args),
     });
   }, [onCameraStateReady, orbitControls.orbitTargetRef, orbitControls.orbitDistanceRef]);
+
+  // Double-click ray pick on Gaussians in orbit mode: immediately switches orbit center
+  // and orbit distance to the picked 3D Gaussian and smoothly pans the camera to match.
+  const pickSeqRef = useRef(0);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !isOrbitMode || !sceneManager) return;
+
+    const handleDoubleClick = async (event) => {
+      if (event.target !== canvas || event.button !== 0 || event.defaultPrevented) return;
+      const oc = orbitControlsRef.current;
+      if (oc?.hasDragged?.current || oc?.wasRecentlyDragged?.(250)) return;
+      const cam = cameraRef.current;
+      if (!cam) return;
+
+      const view = cam.viewMatrix;
+      const proj = cam.projectionMatrix;
+      const mapped = clientPointToRay(canvas, event.clientX, event.clientY, view, proj);
+      if (!mapped) return;
+
+      const projFx = Math.abs((proj?.[0] ?? 0) * mapped.width * 0.5);
+      const fx = projFx > 0 ? projFx : mapped.width * 0.5;
+      // 6 CSS-px pick radius scaled into framebuffer pixels, matching ColmapVisualizer point hover
+      const hitRadiusPx = Math.max(3, 6 * Math.max(mapped.scaleX, mapped.scaleY));
+      const tanHalfAngle = hitRadiusPx / fx;
+      const pickTime = renderPipelineRef.current?._frameTargetTime
+        ?? (typeof timeSourceRef.current?.current === 'number' ? timeSourceRef.current.current : controlledTimeRef.current ?? 0.5);
+
+      const seq = ++pickSeqRef.current;
+      const objects = sceneManager.getAllObjects().filter(o => o.loaded && o.worker);
+      if (objects.length === 0) return;
+
+      const pickOne = (obj) => new Promise((resolve) => {
+        const modelMatrix = (obj.position && obj.rotation && obj.scale)
+          ? obj.getModelMatrix(createTransformMatrix)
+          : null;
+        const invModel = modelMatrix ? invert4(modelMatrix) : null;
+        const localRay = invModel ? transformRayByMatrix(mapped.ray, invModel) : mapped.ray;
+        if (!localRay) { resolve(null); return; }
+
+        const reqId = `${seq}:${obj.id}`;
+        let settled = false;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          obj.worker?.removeEventListener?.('message', onMsg);
+          resolve(value);
+        };
+        const onMsg = (msgEvent) => {
+          const res = msgEvent.data?.pickResult;
+          if (!res || res.requestId !== reqId) return;
+          if (!res.hit) { finish(null); return; }
+          const worldPos = modelMatrix ? transformPointByMatrix(res.hit.position, modelMatrix) : res.hit.position;
+          const dx = worldPos[0] - mapped.ray.origin[0];
+          const dy = worldPos[1] - mapped.ray.origin[1];
+          const dz = worldPos[2] - mapped.ray.origin[2];
+          const worldT = dx * mapped.ray.direction[0] + dy * mapped.ray.direction[1] + dz * mapped.ray.direction[2];
+          finish(worldT > 0 ? { position: worldPos, t: worldT, index: res.hit.index } : null);
+        };
+        const timer = setTimeout(() => finish(null), 1500);
+        obj.worker.addEventListener('message', onMsg);
+        obj.worker.postMessage({
+          pickRay: {
+            requestId: reqId,
+            origin: localRay.origin,
+            direction: localRay.direction,
+            tanHalfAngle,
+            minRadius: 0.001,
+            minT: 0.05,
+            time: pickTime,
+          },
+        });
+      });
+
+      const hits = await Promise.all(objects.map(pickOne));
+      if (seq !== pickSeqRef.current) return;
+      let best = null;
+      for (const h of hits) {
+        if (h && (!best || h.t < best.t)) best = h;
+      }
+      if (!best) return;
+      orbitControlsRef.current?.focusOnTarget(best.position, { smooth: true });
+      invalidateRef.current();
+    };
+
+    canvas.addEventListener('dblclick', handleDoubleClick);
+    return () => {
+      pickSeqRef.current += 1;
+      canvas.removeEventListener('dblclick', handleDoubleClick);
+    };
+  }, [canvasRef, isOrbitMode, sceneManager]);
 
   // 加载所有场景对象相关的 refs
   const loadingRef = useRef(new Set());
@@ -871,11 +971,12 @@ export default function HoloEngineRuntime({
       }
     }
 
-    // 更新相机输入（业务逻辑：用户交互）
+    // 更新相机输入（业务逻辑：用户交互；或正在进行的双击平滑对焦过渡）
     const now = performance.now();
     const deltaTime = (now - lastFrameTimeRef.current) / 1000;
     lastFrameTimeRef.current = now;
-    if (!suspendedRef.current) cameraInputRef.current(Math.min(deltaTime, 0.1));
+    const transitionRunning = isOrbitMode && orbitControlsRef.current?.isFocusTransitionActive?.();
+    if (!suspendedRef.current || transitionRunning) cameraInputRef.current(Math.min(deltaTime, 0.1));
 
     // 更新渲染管线的视图矩阵和相机
     const pipeline = renderPipelineRef.current;
@@ -922,8 +1023,10 @@ export default function HoloEngineRuntime({
       objectOrder // 对象顺序列表（按hierarchy顺序）
     );
 
-    if (!suspendedRef.current) animationFrameRef.current = requestAnimationFrame(render);
-  }, [canvasRef, sceneManager]);
+    if (!suspendedRef.current || (isOrbitMode && orbitControlsRef.current?.isFocusTransitionActive?.())) {
+      animationFrameRef.current = requestAnimationFrame(render);
+    }
+  }, [canvasRef, sceneManager, isOrbitMode]);
 
   // 启动渲染循环
   useEffect(() => {

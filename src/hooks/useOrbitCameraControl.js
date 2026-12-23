@@ -2,6 +2,77 @@ import { useEffect, useRef, useCallback } from 'react';
 import { Camera, PITCH_LIMIT_RAD } from '../core/utils/Camera';
 import { globalGizmoDragging } from '../utils/gizmoState';
 
+const DEFAULT_FOCUS_DURATION_MS = 280;
+
+/**
+ * Pure geometric goal computation for orbiting around a newly picked target point.
+ *
+ * Preserves the camera's current viewing direction (`forward`) so camera translation is
+ * purely lateral (screen-parallel pan) with zero rotation jump:
+ * - `orbitRadius` is updated immediately to the target's depth along `forward` (clamped >= minDistance).
+ * - `endPos = target - forward * orbitRadius` places `target` at the exact center of the view
+ *   in a stable orbit state once the smooth translation completes.
+ */
+export function computeOrbitFocusGoal(cameraPos, forward, target, minDistance = 0.1) {
+  if (!Array.isArray(cameraPos) || cameraPos.length !== 3 ||
+      !Array.isArray(forward) || forward.length !== 3 ||
+      !Array.isArray(target) || target.length !== 3) {
+    return null;
+  }
+  const fLen = Math.hypot(forward[0], forward[1], forward[2]);
+  if (!(fLen > 1e-6)) return null;
+  const fwd = [forward[0] / fLen, forward[1] / fLen, forward[2] / fLen];
+  const dx = target[0] - cameraPos[0];
+  const dy = target[1] - cameraPos[1];
+  const dz = target[2] - cameraPos[2];
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dz)) return null;
+
+  const planeDistance = Math.abs(fwd[0] * dx + fwd[1] * dy + fwd[2] * dz);
+  const rawDistance = planeDistance > 1e-6 ? planeDistance : Math.hypot(dx, dy, dz);
+  const orbitRadius = Math.max(minDistance, rawDistance);
+  const endPos = [
+    target[0] - fwd[0] * orbitRadius,
+    target[1] - fwd[1] * orbitRadius,
+    target[2] - fwd[2] * orbitRadius,
+  ];
+  return {
+    orbitRadius,
+    startPos: [cameraPos[0], cameraPos[1], cameraPos[2]],
+    endPos,
+    target: [target[0], target[1], target[2]],
+  };
+}
+
+/**
+ * Cubic ease-out step for smooth orbit-focus camera translation.
+ * Uses wall-clock `nowMs - startedAt` when available so transitions finish in true real time
+ * regardless of frame rate or clamped deltaTime; falls back to `deltaSec` for deterministic tests.
+ */
+export function stepOrbitFocusTransition(transition, deltaSec, nowMs = null) {
+  if (!transition) return null;
+  const durationMs = transition.durationMs > 0 ? transition.durationMs : DEFAULT_FOCUS_DURATION_MS;
+  let elapsedMs;
+  if (Number.isFinite(nowMs) && Number.isFinite(transition.startedAt)) {
+    elapsedMs = Math.max(transition.elapsedMs ?? 0, nowMs - transition.startedAt);
+  } else {
+    const dtMs = Number.isFinite(deltaSec) && deltaSec > 0 ? deltaSec * 1000 : 0;
+    elapsedMs = (transition.elapsedMs ?? 0) + dtMs;
+  }
+  const u = Math.min(1, elapsedMs / durationMs);
+  const ease = 1 - Math.pow(1 - u, 3);
+  const pos = [
+    transition.startPos[0] + (transition.endPos[0] - transition.startPos[0]) * ease,
+    transition.startPos[1] + (transition.endPos[1] - transition.startPos[1]) * ease,
+    transition.startPos[2] + (transition.endPos[2] - transition.startPos[2]) * ease,
+  ];
+  return {
+    elapsedMs,
+    u,
+    done: u >= 1,
+    position: u >= 1 ? [...transition.endPos] : pos,
+  };
+}
+
 /**
  * Orbit 风格相机控制 Hook
  * 实现轨道相机控制：相机围绕目标点旋转，鼠标拖拽旋转，滚轮缩放
@@ -34,6 +105,7 @@ export function useOrbitCameraControl(
   
   // 拖拽检测相关 refs（暴露给外部使用）
   const hasDraggedRef = useRef(false); // 是否已经发生了拖拽
+  const lastDragAtRef = useRef(0);     // 最近一次有效拖拽结束时间戳（防止拖拽尾随双击误触）
   const mouseDownPosRef = useRef(null); // 鼠标按下的位置（用于检测拖拽）
   const DRAG_THRESHOLD = 5; // 拖拽阈值（像素）
   
@@ -41,6 +113,8 @@ export function useOrbitCameraControl(
   const targetRef = useRef([0, 0, 0]); // 目标点（世界坐标）
   const distanceRef = useRef(initialOrbitRadius); // 相机到目标点的距离
   const targetDistanceRef = useRef(initialOrbitRadius); // 目标距离（用于平滑缩放）
+  // 双击对焦平滑平移状态：target/distance 立即切换到命中点，camera.position 平滑平移至稳定 orbit 位置
+  const focusTransitionRef = useRef(null);
   
   cameraSpeedMultiplierRef.current = cameraSpeedMultiplier;
   minOrbitRadiusRef.current = minOrbitRadius;
@@ -206,9 +280,37 @@ export function useOrbitCameraControl(
     return camera.viewMatrix;
   }, [cameraRef, cross, dot, normalize, viewMatrixRef, navigation]);
 
-  const focusOnTarget = useCallback((target) => {
+  // 中断正在进行的双击平滑平移。syncTargetToCamera=true 时将 target 同步到当前相机朝向的真实几何支点，
+  // 防止用户中途滚轮/拖拽触发 computeViewMatrix 时发生视角跳变。
+  const cancelFocusTransition = useCallback((syncTargetToCamera = true) => {
+    if (!focusTransitionRef.current) return false;
+    focusTransitionRef.current = null;
+    if (syncTargetToCamera && cameraRef.current) {
+      if (!(cameraRef.current instanceof Camera)) {
+        try {
+          cameraRef.current = Camera.fromPlainObject(cameraRef.current);
+        } catch {
+          return true;
+        }
+      }
+      const camera = cameraRef.current;
+      const rotation = camera.rotation;
+      const forward = normalize([rotation[0][2], rotation[1][2], rotation[2][2]], [0, 0, 1]);
+      const pos = camera.position;
+      const radius = Math.max(0.1, distanceRef.current);
+      targetRef.current = [
+        pos[0] + forward[0] * radius,
+        pos[1] + forward[1] * radius,
+        pos[2] + forward[2] * radius,
+      ];
+      targetDistanceRef.current = radius;
+    }
+    return true;
+  }, [cameraRef, normalize]);
+
+  const focusOnTarget = useCallback((target, options = {}) => {
     if (!cameraRef.current || !Array.isArray(target) || target.length !== 3) {
-      return;
+      return false;
     }
 
     if (!(cameraRef.current instanceof Camera)) {
@@ -216,33 +318,48 @@ export function useOrbitCameraControl(
         cameraRef.current = Camera.fromPlainObject(cameraRef.current);
       } catch (error) {
         console.error('[useOrbitCameraControl] Failed to convert camera to Camera instance:', error);
-        return;
+        return false;
       }
     }
 
     const camera = cameraRef.current;
     const rotation = camera.rotation;
     const forward = normalize([rotation[0][2], rotation[1][2], rotation[2][2]], [0, 0, 1]);
-    const cameraPos = camera.position;
-    const toTarget = [
-      target[0] - cameraPos[0],
-      target[1] - cameraPos[1],
-      target[2] - cameraPos[2],
-    ];
-    const planeDistance = Math.abs(dot(forward, toTarget));
-    const orbitRadius = Math.max(0.1, planeDistance);
-    const newPos = [
-      target[0] - forward[0] * orbitRadius,
-      target[1] - forward[1] * orbitRadius,
-      target[2] - forward[2] * orbitRadius,
-    ];
+    const goal = computeOrbitFocusGoal(camera.position, forward, target, 0.1);
+    if (!goal) return false;
 
-    camera.position = newPos;
-    targetRef.current = [...target];
-    distanceRef.current = orbitRadius;
-    targetDistanceRef.current = orbitRadius;
-    updateViewMatrix(camera);
-  }, [cameraRef, normalize, dot, updateViewMatrix]);
+    // 无论是否平滑平移，orbit 中心与 orbit 距离立即切换到命中点的新稳定值
+    targetRef.current = [...goal.target];
+    distanceRef.current = goal.orbitRadius;
+    targetDistanceRef.current = goal.orbitRadius;
+
+    const smooth = options?.smooth === true;
+    const moveDist = Math.hypot(
+      goal.endPos[0] - goal.startPos[0],
+      goal.endPos[1] - goal.startPos[1],
+      goal.endPos[2] - goal.startPos[2]
+    );
+    if (!smooth || moveDist < 1e-6) {
+      focusTransitionRef.current = null;
+      camera.position = goal.endPos;
+      updateViewMatrix(camera);
+      return true;
+    }
+
+    const durationMs = typeof options?.durationMs === 'number' && options.durationMs > 0
+      ? options.durationMs
+      : DEFAULT_FOCUS_DURATION_MS;
+    focusTransitionRef.current = {
+      startPos: goal.startPos,
+      endPos: goal.endPos,
+      target: goal.target,
+      orbitRadius: goal.orbitRadius,
+      startedAt: performance.now(),
+      elapsedMs: 0,
+      durationMs,
+    };
+    return true;
+  }, [cameraRef, normalize, updateViewMatrix]);
 
   const applyOrbitRotation = useCallback((dYaw, dPitch) => {
     if (globalGizmoDragging.current) {
@@ -263,6 +380,7 @@ export function useOrbitCameraControl(
     }
 
     const camera = cameraRef.current;
+    cancelFocusTransition(true);
     const worldUp = worldUpRef.current || camera.worldUp || [0, 1, 0];
     const cameraPos = camera.position;
     const rotation = camera.rotation;
@@ -410,6 +528,7 @@ export function useOrbitCameraControl(
       if (/\d/.test(e.key) && camerasRef.current) {
         const index = parseInt(e.key);
         if (index < camerasRef.current.length) {
+          cancelFocusTransition(false);
           currentCameraIndexRef.current = index;
           let cam = camerasRef.current[index];
           // 确保是 Camera 实例
@@ -427,6 +546,7 @@ export function useOrbitCameraControl(
 
       // +/- 切换相机
       if (['-', '_'].includes(e.key) && camerasRef.current) {
+        cancelFocusTransition(false);
         currentCameraIndexRef.current = (currentCameraIndexRef.current + camerasRef.current.length - 1) % camerasRef.current.length;
         let cam = camerasRef.current[currentCameraIndexRef.current];
         if (!(cam instanceof Camera)) {
@@ -440,6 +560,7 @@ export function useOrbitCameraControl(
         if (onCameraChange) onCameraChange(cam, currentCameraIndexRef.current);
       }
       if (['+', '='].includes(e.key) && camerasRef.current) {
+        cancelFocusTransition(false);
         currentCameraIndexRef.current = (currentCameraIndexRef.current + 1) % camerasRef.current.length;
         let cam = camerasRef.current[currentCameraIndexRef.current];
         if (!(cam instanceof Camera)) {
@@ -486,7 +607,7 @@ export function useOrbitCameraControl(
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleBlur);
     };
-  }, [enabled, viewMatrixRef, camerasRef, updateViewMatrix, onCameraChange, notifyUserInput, updateTargetAndDistance, navigation]);
+  }, [enabled, viewMatrixRef, camerasRef, updateViewMatrix, onCameraChange, notifyUserInput, updateTargetAndDistance, navigation, cancelFocusTransition]);
 
   // 鼠标控制
   useEffect(() => {
@@ -520,6 +641,7 @@ export function useOrbitCameraControl(
         canvas.focus();
       }
       
+      cancelFocusTransition(true);
       notifyUserInput();
       e.preventDefault();
       e.stopPropagation();
@@ -561,6 +683,7 @@ export function useOrbitCameraControl(
         const dragDy = Math.abs(e.clientY - mouseDownPosRef.current.y);
         if (dragDx > DRAG_THRESHOLD || dragDy > DRAG_THRESHOLD) {
           hasDraggedRef.current = true;
+          lastDragAtRef.current = performance.now();
         }
       }
 
@@ -607,7 +730,7 @@ export function useOrbitCameraControl(
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [enabled, canvasRef, viewMatrixRef, updateViewMatrix, notifyUserInput, applyOrbitRotation, disableLeftMouseButton]);
+  }, [enabled, canvasRef, viewMatrixRef, updateViewMatrix, notifyUserInput, applyOrbitRotation, disableLeftMouseButton, cancelFocusTransition]);
 
   // 滚轮控制（缩放）
   useEffect(() => {
@@ -615,6 +738,7 @@ export function useOrbitCameraControl(
     
     const handleWheel = (e) => {
       // Orbit 模式：滚轮缩放（改变距离）
+      cancelFocusTransition(true);
       notifyUserInput();
       e.preventDefault();
 
@@ -641,7 +765,7 @@ export function useOrbitCameraControl(
     return () => {
       window.removeEventListener('wheel', handleWheel);
     };
-  }, [enabled, viewMatrixRef, updateViewMatrix, notifyUserInput, computeViewMatrix]);
+  }, [enabled, viewMatrixRef, updateViewMatrix, notifyUserInput, computeViewMatrix, cancelFocusTransition]);
 
   // 触摸控制
   useEffect(() => {
@@ -651,6 +775,7 @@ export function useOrbitCameraControl(
     if (!canvas) return;
 
     const handleTouchStart = (e) => {
+      cancelFocusTransition(true);
       e.preventDefault();
       if (e.touches.length === 1) {
         notifyUserInput();
@@ -731,7 +856,7 @@ export function useOrbitCameraControl(
       canvas.removeEventListener('touchmove', handleTouchMove);
       canvas.removeEventListener('touchend', handleTouchEnd);
     };
-  }, [enabled, canvasRef, viewMatrixRef, updateViewMatrix, notifyUserInput, applyOrbitRotation, computeViewMatrix]);
+  }, [enabled, canvasRef, viewMatrixRef, updateViewMatrix, notifyUserInput, applyOrbitRotation, computeViewMatrix, cancelFocusTransition]);
 
   // 在渲染循环中处理键盘输入（Orbit 模式：按 Fly 模式同样的键盘响应）
   const updateCameraFromInput = useCallback((deltaTime) => {
@@ -768,10 +893,12 @@ export function useOrbitCameraControl(
                          keys.has('ArrowRight');
     
     if (hasWASD || hasSpace || hasShiftAlt || hasArrowKeys) {
+      cancelFocusTransition(true);
       notifyUserInput(true);
     }
 
     if (viewerInput?.roll && deltaTime) {
+      cancelFocusTransition(true);
       camera.rollNavigation(viewerInput.roll * deltaTime * Math.PI / 2);
       updateViewMatrix(camera);
       notifyUserInput(true);
@@ -865,20 +992,57 @@ export function useOrbitCameraControl(
       updateViewMatrix(camera);
     }
 
-    if (Math.abs(targetDistanceRef.current - distanceRef.current) > 0.001) {
+    // 推进双击对焦平滑平移（若未被用户输入打断）
+    if (focusTransitionRef.current) {
+      const step = stepOrbitFocusTransition(focusTransitionRef.current, deltaTime, performance.now());
+      if (step) {
+        focusTransitionRef.current.elapsedMs = step.elapsedMs;
+        camera.position = step.position;
+        if (step.done) {
+          targetRef.current = [...focusTransitionRef.current.target];
+          distanceRef.current = focusTransitionRef.current.orbitRadius;
+          targetDistanceRef.current = focusTransitionRef.current.orbitRadius;
+          focusTransitionRef.current = null;
+        }
+        updateViewMatrix(camera);
+      }
+    } else if (Math.abs(targetDistanceRef.current - distanceRef.current) > 0.001) {
       distanceRef.current += (targetDistanceRef.current - distanceRef.current) * 0.1;
       const newViewMatrix = computeViewMatrix();
       updateViewMatrix(newViewMatrix);
     }
-  }, [enabled, cameraRef, updateViewMatrix, notifyUserInput, computeViewMatrix, cameraSpeedMultiplier, navigation]);
+  }, [enabled, cameraRef, updateViewMatrix, notifyUserInput, computeViewMatrix, cameraSpeedMultiplier, navigation, cancelFocusTransition]);
+
+  // 暴露只读 orbit 状态查询函数在 canvas 上，零渲染开销，供自动化验证与调试读取
+  useEffect(() => {
+    const canvas = canvasRef?.current;
+    if (!canvas || !enabled) return;
+    canvas.__holoOrbitState = () => {
+      const cam = cameraRef.current;
+      const pos = cam ? (cam._position ?? cam.position) : null;
+      return {
+        target: [...targetRef.current],
+        distance: distanceRef.current,
+        targetDistance: targetDistanceRef.current,
+        position: pos ? [...pos] : null,
+        transitioning: focusTransitionRef.current !== null,
+      };
+    };
+    return () => {
+      if (canvas.__holoOrbitState) delete canvas.__holoOrbitState;
+    };
+  }, [canvasRef, enabled, cameraRef]);
 
   return {
     updateCameraFromInput,
     focusOnTarget,
+    cancelFocusTransition,
+    isFocusTransitionActive: () => focusTransitionRef.current !== null,
     activeKeys: activeKeysRef.current,
     carousel: false,
     // 拖拽检测 API
     hasDragged: hasDraggedRef, // ref，外部可以通过 .current 访问，表示是否已经发生了拖拽
+    wasRecentlyDragged: (windowMs = 300) => (performance.now() - lastDragAtRef.current) < windowMs,
     getMouseDownPos: () => mouseDownPosRef.current, // 获取鼠标按下位置
     // 视角保存/恢复 API（供外部序列化 orbit 状态）
     orbitTargetRef: targetRef,
