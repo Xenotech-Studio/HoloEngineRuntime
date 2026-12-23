@@ -3,6 +3,88 @@ import { Camera, PITCH_LIMIT_RAD } from '../core/utils/Camera';
 import { globalGizmoDragging } from '../utils/gizmoState';
 
 const DEFAULT_FOCUS_DURATION_MS = 280;
+export const DEFAULT_MIN_ORBIT_RADIUS = 0.6;
+export const DEFAULT_MAX_ORBIT_RADIUS = 100;
+
+/**
+ * Pure frame-rate-independent orbit forward/backward step for ArrowUp/ArrowDown:
+ * - Moving forward (`step > 0`): shrinks `distance` first down to `effectiveMin = min(distance, minOrbitRadius)`
+ *   while keeping `target` fixed; any remaining forward travel moves both `position` and `target` together.
+ * - Moving backward (`step < 0`): grows `distance` first up to `effectiveMax = max(distance, maxOrbitRadius)`
+ *   while keeping `target` fixed (reversible with forward travel and matching existing orbit zoom semantics);
+ *   any remaining backward travel moves both `position` and `target` together.
+ *
+ * Guarantees C0/C1 camera continuity across thresholds and never jumps `distance` when starting
+ * inside `[0.1, minOrbitRadius)` (e.g. after close double-click focus or wheel zoom).
+ */
+export function stepOrbitForwardBackward({
+  position,
+  target,
+  forward,
+  distance,
+  step,
+  minOrbitRadius = DEFAULT_MIN_ORBIT_RADIUS,
+  maxOrbitRadius = DEFAULT_MAX_ORBIT_RADIUS,
+}) {
+  if (!Array.isArray(position) || position.length !== 3 ||
+      !Array.isArray(forward) || forward.length !== 3 ||
+      !Number.isFinite(distance) || !Number.isFinite(step) || Math.abs(step) < 1e-12) {
+    return null;
+  }
+  const fLen = Math.hypot(forward[0], forward[1], forward[2]);
+  if (!(fLen > 1e-6)) return null;
+  const fwd = [forward[0] / fLen, forward[1] / fLen, forward[2] / fLen];
+
+  const baseDist = Math.max(0.1, distance);
+  const baseTarget = Array.isArray(target) && target.length === 3
+    ? [target[0], target[1], target[2]]
+    : [
+        position[0] + fwd[0] * baseDist,
+        position[1] + fwd[1] * baseDist,
+        position[2] + fwd[2] * baseDist,
+      ];
+
+  const nextPosition = [
+    position[0] + fwd[0] * step,
+    position[1] + fwd[1] * step,
+    position[2] + fwd[2] * step,
+  ];
+
+  let nextDistance = baseDist;
+  let targetShift = 0;
+
+  if (step > 0) {
+    // Forward: shrink orbit radius down to min threshold first, then push target forward.
+    const minThresh = Number.isFinite(minOrbitRadius) && minOrbitRadius > 0
+      ? Math.min(baseDist, minOrbitRadius)
+      : Math.min(baseDist, DEFAULT_MIN_ORBIT_RADIUS);
+    const shrink = Math.min(step, Math.max(0, baseDist - minThresh));
+    nextDistance = baseDist - shrink;
+    targetShift = step - shrink;
+  } else {
+    // Backward: grow orbit radius up to max threshold first, then pull target backward.
+    const back = -step;
+    const maxThresh = Number.isFinite(maxOrbitRadius) && maxOrbitRadius > 0
+      ? Math.max(baseDist, maxOrbitRadius)
+      : Infinity;
+    const grow = Math.min(back, Math.max(0, maxThresh - baseDist));
+    nextDistance = baseDist + grow;
+    targetShift = -(back - grow);
+  }
+
+  const nextTarget = [
+    baseTarget[0] + fwd[0] * targetShift,
+    baseTarget[1] + fwd[1] * targetShift,
+    baseTarget[2] + fwd[2] * targetShift,
+  ];
+
+  return {
+    position: nextPosition,
+    target: nextTarget,
+    distance: nextDistance,
+    targetMoved: Math.abs(targetShift) > 1e-12,
+  };
+}
 
 /**
  * Pure geometric goal computation for orbiting around a newly picked target point.
@@ -90,9 +172,10 @@ export function useOrbitCameraControl(
   disableLeftMouseButton = false,
   cameraSpeedMultiplier = 0.5,
   initialOrbitRadius = 15,
-  minOrbitRadius = 0.6,
+  minOrbitRadius = DEFAULT_MIN_ORBIT_RADIUS,
   enabled = true,
-  navigation = null  // 是否启用此控制模式
+  navigation = null, // 是否启用此控制模式
+  maxOrbitRadius = DEFAULT_MAX_ORBIT_RADIUS
 ) {
   const activeKeysRef = useRef([]);
   const mouseDownRef = useRef(false);
@@ -102,6 +185,7 @@ export function useOrbitCameraControl(
   const worldUpRef = useRef(null);
   const cameraSpeedMultiplierRef = useRef(cameraSpeedMultiplier);
   const minOrbitRadiusRef = useRef(minOrbitRadius);
+  const maxOrbitRadiusRef = useRef(maxOrbitRadius);
   
   // 拖拽检测相关 refs（暴露给外部使用）
   const hasDraggedRef = useRef(false); // 是否已经发生了拖拽
@@ -118,6 +202,7 @@ export function useOrbitCameraControl(
   
   cameraSpeedMultiplierRef.current = cameraSpeedMultiplier;
   minOrbitRadiusRef.current = minOrbitRadius;
+  maxOrbitRadiusRef.current = maxOrbitRadius;
 
   const normalize = useCallback((v, fallback = [0, 0, 1]) => {
     const len = Math.hypot(v[0], v[1], v[2]);
@@ -513,7 +598,8 @@ export function useOrbitCameraControl(
       }
       
       const isViewControlKey = ['KeyA', 'KeyD', 'KeyW', 'KeyS', 'Space', 
-                                'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight'].includes(e.code);
+                                'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight',
+                                'ArrowUp', 'ArrowDown'].includes(e.code);
       
       if (isViewControlKey) {
         notifyUserInput();
@@ -911,12 +997,15 @@ export function useOrbitCameraControl(
     let moved = false;
     const beforePos = camera.position;
     const minOrbitRadius = minOrbitRadiusRef.current;
+    const maxOrbitRadius = maxOrbitRadiusRef.current;
 
     // W/S：拉近/拉远（同时调整环绕半径，直到阈值）
     const rotation = camera.rotation;
     const forward = normalize([rotation[0][2], rotation[1][2], rotation[2][2]], [0, 0, 1]);
     const hasW = keys.has('KeyW');
     const hasS = keys.has('KeyS');
+    const hasArrowUp = keys.has('ArrowUp');
+    const hasArrowDown = keys.has('ArrowDown');
 
     if (hasW) {
       const delta = [forward[0] * moveSpeed, forward[1] * moveSpeed, forward[2] * moveSpeed];
@@ -953,6 +1042,27 @@ export function useOrbitCameraControl(
       targetDistanceRef.current = distanceRef.current;
     }
 
+    // 前后方向键（ArrowUp/ArrowDown）：优先沿视线改变 orbit 轴长，达到阈值后相机与 orbit target 一起移动
+    const arrowStep = (hasArrowUp ? moveSpeed : 0) - (hasArrowDown ? moveSpeed : 0);
+    if (Math.abs(arrowStep) > 1e-12) {
+      const res = stepOrbitForwardBackward({
+        position: camera.position,
+        target: targetRef.current,
+        forward,
+        distance: distanceRef.current,
+        step: arrowStep,
+        minOrbitRadius,
+        maxOrbitRadius,
+      });
+      if (res) {
+        camera.position = res.position;
+        targetRef.current = res.target;
+        distanceRef.current = res.distance;
+        targetDistanceRef.current = res.distance;
+        moved = true;
+      }
+    }
+
     // A/D：左移/右移
     if (keys.has('KeyA')) {
       camera.moveLocal(-moveSpeed, 0, 0);
@@ -979,16 +1089,7 @@ export function useOrbitCameraControl(
 
     if (moved) {
       const afterPos = camera.position;
-      const delta = [
-        afterPos[0] - beforePos[0],
-        afterPos[1] - beforePos[1],
-        afterPos[2] - beforePos[2],
-      ];
-      targetRef.current = navigation ? afterPos.map((value, i) => value + forward[i] * distanceRef.current) : [
-        targetRef.current[0] + delta[0],
-        targetRef.current[1] + delta[1],
-        targetRef.current[2] + delta[2],
-      ];
+      targetRef.current = afterPos.map((value, i) => value + forward[i] * distanceRef.current);
       updateViewMatrix(camera);
     }
 

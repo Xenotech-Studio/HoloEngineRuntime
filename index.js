@@ -37,7 +37,7 @@ export { MaterialFactory } from './src/core/utils/MaterialFactory';
 // Hooks
 export { useWebGL } from './src/hooks/useWebGL';
 export { useFpsCameraControl } from './src/hooks/useFpsCameraControl';
-export { useOrbitCameraControl, computeOrbitFocusGoal, stepOrbitFocusTransition } from './src/hooks/useOrbitCameraControl';
+export { useOrbitCameraControl, computeOrbitFocusGoal, stepOrbitFocusTransition, stepOrbitForwardBackward, DEFAULT_MIN_ORBIT_RADIUS, DEFAULT_MAX_ORBIT_RADIUS } from './src/hooks/useOrbitCameraControl';
 export { useAutoInterpCamera } from './src/hooks/useAutoInterpCamera';
 export { usePanView } from './src/hooks/usePanView';
 export { usePlyLoader, loadPlyFile } from './src/hooks/usePlyLoader';
