@@ -21,7 +21,7 @@ function buildDepthSortData(message) {
     vertexCount = Math.floor((texture.byteLength - (message.remaining || 0)) / 4 / strideU32);
   }
   if (!Number.isSafeInteger(vertexCount) || vertexCount < 0 || vertexCount * strideU32 * 4 > texture.byteLength) throw new Error('Invalid worker vertexCount');
-  if (message.representation !== undefined && !['stg', 'freetimegs'].includes(message.representation)) throw new Error('Unknown worker representation');
+  if (message.representation !== undefined && !['stg', 'freetimegs', 'k4d'].includes(message.representation)) throw new Error('Unknown worker representation');
   const kiriv = message.precisionVariant === 'kiriv_f32';
   if (kiriv && strideU32 !== 128) throw new Error('Invalid KiriV runtime stride');
   positions = new Float32Array(vertexCount * 3);
@@ -61,7 +61,9 @@ function buildDepthSortData(message) {
   for (let k = 0; k < motion.length; k++) {
     if (motion[k] !== 0) { hasMotion = true; break; }
   }
-  return { positions, motion, trbfCenter, vertexCount, hasMotion };
+  const timeStart = Number.isFinite(message.timeStart) ? message.timeStart : 0;
+  const timeSpan = Number.isFinite(message.timeSpan) && message.timeSpan > 0 ? message.timeSpan : 1;
+  return { positions, motion, trbfCenter, vertexCount, hasMotion, timeStart, timeSpan };
 }
 
 function postDepthSortData(worker, message) {
@@ -140,6 +142,8 @@ function createWorker(self, wasmUrl = null, initialSimd = null) {
   let trbfCenter;       // [N] trbf center fp32 (decoded from half2x16 low half of u32[15])
   let hasMotion = false; // 是否有非零 motion (3DGS 全 0, 4DGS 非 0). 决定是否每帧 re-sort.
   let currentTime = 0.5; // 4DGS frozen time; updated each frame via postMessage
+  let timeStart = 0.0;
+  let timeSpan = 1.0;
   let useMotionEvolvedSort = true; // E5: sort by motion-evolved positions (not static_xyz)
   let viewProj;
   let vertexCount;
@@ -187,10 +191,11 @@ function createWorker(self, wasmUrl = null, initialSimd = null) {
     // 注意: 这里不要再声明 hasMotion 同名 const, 会跟外层 hasMotion 撞 TDZ -> 整个
     // runSort 抛 ReferenceError -> worker 永远不出 depthIndex -> 黑屏.
     const applyMotion = useMotionEvolvedSort && hasMotion && motion && trbfCenter;
+    const evalTime = timeStart + currentTime * timeSpan;
     let simdDepths = null;
     if (simd) {
       try {
-        simdDepths = simd.depths(positions, motion, trbfCenter, vertexCount, applyMotion, currentTime, viewProj);
+        simdDepths = simd.depths(positions, motion, trbfCenter, vertexCount, applyMotion, evalTime, viewProj);
       } catch {
         simd = null; // Memory limits must not break rendering.
       }
@@ -208,7 +213,7 @@ function createWorker(self, wasmUrl = null, initialSimd = null) {
           // rasterizer 同款 motion-evolved 排序。
           // 索引: motion[9i+0..2]=linear (motion_0..2), [3..5]=quadratic (motion_3..5),
           //       [6..8]=cubic (motion_6..8). 与 shader 中 tpos 公式 (line 48) 对应.
-          const dt = currentTime - trbfCenter[i];
+          const dt = evalTime - trbfCenter[i];
           const dt2 = dt * dt;
           const dt3 = dt2 * dt;
           const b = 9 * i;
@@ -333,6 +338,55 @@ function createWorker(self, wasmUrl = null, initialSimd = null) {
       if (freeDepthBuffers.length > 4) freeDepthBuffers.shift();
       return;
     }
+    if (e.data.pickRay) {
+      const req = e.data.pickRay;
+      let bestIdx = -1;
+      let bestT = Infinity;
+      let bestX = 0, bestY = 0, bestZ = 0;
+      if (positions && vertexCount > 0 && Array.isArray(req.origin) && Array.isArray(req.direction)) {
+        const ox = req.origin[0], oy = req.origin[1], oz = req.origin[2];
+        const dx = req.direction[0], dy = req.direction[1], dz = req.direction[2];
+        const tanHalf = Number.isFinite(req.tanHalfAngle) && req.tanHalfAngle > 0 ? req.tanHalfAngle : 0.006;
+        const minRadius = Number.isFinite(req.minRadius) && req.minRadius > 0 ? req.minRadius : 0.001;
+        const minT = Number.isFinite(req.minT) ? req.minT : 0.05;
+        const applyMotion = useMotionEvolvedSort && hasMotion && motion && trbfCenter;
+        const pickTime = Number.isFinite(req.time) ? req.time : currentTime;
+        const evalTime = timeStart + pickTime * timeSpan;
+        for (let i = 0; i < vertexCount; i++) {
+          let px = positions[3 * i + 0];
+          let py = positions[3 * i + 1];
+          let pz = positions[3 * i + 2];
+          if (applyMotion) {
+            const dt = evalTime - trbfCenter[i];
+            const dt2 = dt * dt;
+            const dt3 = dt2 * dt;
+            const b = 9 * i;
+            px += motion[b + 0] * dt + motion[b + 3] * dt2 + motion[b + 6] * dt3;
+            py += motion[b + 1] * dt + motion[b + 4] * dt2 + motion[b + 7] * dt3;
+            pz += motion[b + 2] * dt + motion[b + 5] * dt2 + motion[b + 8] * dt3;
+          }
+          const vx = px - ox, vy = py - oy, vz = pz - oz;
+          const t = vx * dx + vy * dy + vz * dz;
+          if (t <= minT || t >= bestT) continue;
+          const distSq = vx * vx + vy * vy + vz * vz - t * t;
+          const radius = Math.max(t * tanHalf, minRadius);
+          if (distSq <= radius * radius) {
+            bestT = t;
+            bestIdx = i;
+            bestX = px;
+            bestY = py;
+            bestZ = pz;
+          }
+        }
+      }
+      self.postMessage({
+        pickResult: {
+          requestId: req.requestId,
+          hit: bestIdx >= 0 ? { index: bestIdx, position: [bestX, bestY, bestZ], t: bestT } : null,
+        },
+      });
+      return;
+    }
     if (e.data.sortData) {
       const data = e.data.sortData;
       const n = data.vertexCount;
@@ -343,8 +397,10 @@ function createWorker(self, wasmUrl = null, initialSimd = null) {
         throw new Error('Invalid compact depth sort data');
       }
       ({ positions, motion, trbfCenter, vertexCount, hasMotion } = data);
+      timeStart = Number.isFinite(data.timeStart) ? data.timeStart : 0;
+      timeSpan = Number.isFinite(data.timeSpan) && data.timeSpan > 0 ? data.timeSpan : 1;
     } else if (e.data.texture) {
-      ({ positions, motion, trbfCenter, vertexCount, hasMotion } = buildDepthSortData(e.data));
+      ({ positions, motion, trbfCenter, vertexCount, hasMotion, timeStart, timeSpan } = buildDepthSortData(e.data));
     } else if (e.data.vertexCount) {
       vertexCount = e.data.vertexCount;
     } else if (e.data.enableDebugLogs !== undefined) {

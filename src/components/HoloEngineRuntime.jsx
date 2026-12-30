@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useCallback, useState, useMemo } from 'react';
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useCallback, useState, useMemo } from 'react';
 import { useWebGL } from '../hooks/useWebGL';
 import { useSplatLoader } from '../hooks/useSplatLoader';
 import { useFpsCameraControl } from '../hooks/useFpsCameraControl';
@@ -6,7 +6,8 @@ import { useOrbitCameraControl } from '../hooks/useOrbitCameraControl';
 import { loadAndSetupSplatObject } from '../utils/splatObjectLoader';
 import { isPlyUrl, plyRenderType } from '../utils/ftgsPly.js';
 import { loadAndSetupMeshObject } from '../utils/meshLoader';
-import { getViewMatrix, createTransformMatrix, getProjectionMatrix, calculateDynamicFocal, multiply4, getGLErrorName } from '../core/utils/webgl';
+import { getViewMatrix, createTransformMatrix, getProjectionMatrix, calculateDynamicFocal, multiply4, invert4, getGLErrorName } from '../core/utils/webgl';
+import { clientPointToRay, transformPointByMatrix, transformRayByMatrix } from '../utils/raycasting';
 import { Camera } from '../core/utils/Camera';
 import { initAxisGridRenderer } from '../core/utils/axisGridRenderer';
 import { SceneManager } from '../utils/sceneManager';
@@ -22,6 +23,8 @@ export default function HoloEngineRuntime({
   sceneManager, // SceneManager 实例
   camera,
   onLoadComplete,
+  onDownloadProgress,
+  modelRefresh,
   onError,
   skipFileCameraInit = true,
   onViewMatrixRefReady = null,
@@ -33,6 +36,7 @@ export default function HoloEngineRuntime({
   meshDebugMode = 0, // Mesh 调试模式：0=法线颜色, 1=位置颜色, 2=法线长度, 3=法线-位置差异
   selectedObjectId = null, // 选中的对象ID，用于计算距离以调整移动速度
   cameraSpeedMultiplier = 0.5, // 相机移动速度倍率（由 EditorViewer 计算）
+  navigation = null,
   cameraMode = 'fly', // 相机模式：'fly' (FPS) 或 'orbit'，默认 'fly'（向前兼容）
   showDepthVisualization = false, // 是否显示深度可视化
   depthRange = 30.0, // 深度范围（米），用于调整颜色渐变的最远距离
@@ -48,6 +52,8 @@ export default function HoloEngineRuntime({
   // Opt-in: existing COLMAP/editor consumers retain continuous rendering.
   suspended = false,
   redrawVersion = 0,
+  // Optional imperative invalidation for viewer-owned refs changed outside React.
+  requestRenderRef = null,
   ssaaFactor = 3,
   showGrid,
   showAxes
@@ -55,6 +61,7 @@ export default function HoloEngineRuntime({
   // Retain host zoom even if its message arrives before WebGL initialization.
   const renderScaleRef = useRef(1);
   const invalidateRef = useRef(() => {});
+  useImperativeHandle(requestRenderRef, () => () => invalidateRef.current(), []);
   const suspendedRef = useRef(suspended);
   const observedWorkersRef = useRef(new WeakSet());
   const renderStatsRef = useRef({ version: 'focus-suspend-v1', frames: 0, sortRequests: 0, sortResults: 0, suspended });
@@ -354,7 +361,9 @@ export default function HoloEngineRuntime({
     null, // onNotifyUserInput
     disableLeftMouseButton,
     cameraSpeedMultiplier, // 相机移动速度倍率（由 EditorViewer 计算）
-    !isOrbitMode // enabled: 只在非 Orbit 模式时启用
+    !isOrbitMode,
+    null, // onFovDelta
+    navigation
   );
   
   const orbitControls = useOrbitCameraControl(
@@ -377,14 +386,22 @@ export default function HoloEngineRuntime({
     null, // onNotifyUserInput
     disableLeftMouseButton,
     cameraSpeedMultiplier, // 相机移动速度倍率（由 EditorViewer 计算）
-    isOrbitMode // enabled: 只在 Orbit 模式时启用
+    isOrbitMode, // preserve the runtime’s existing initial orbit radius
+    undefined, // minOrbitRadius
+    navigation ? isOrbitMode : undefined,
+    navigation
   );
   
   const { updateCameraFromInput } = isOrbitMode ? orbitControls : fpsControls;
   // Input hooks close over embedder callbacks. Their identity can change on
-  // an unrelated React update; that must not restart a suspended RAF loop.
+  // an unrelated React update; that must not restart a suspended RAF loop or
+  // churn DOM event listeners / in-flight worker pick tokens.
   const cameraInputRef = useRef(updateCameraFromInput);
-  useLayoutEffect(() => { cameraInputRef.current = updateCameraFromInput; }, [updateCameraFromInput]);
+  const orbitControlsRef = useRef(orbitControls);
+  useLayoutEffect(() => {
+    cameraInputRef.current = updateCameraFromInput;
+    orbitControlsRef.current = orbitControls;
+  }, [updateCameraFromInput, orbitControls]);
 
   // Embedders that need to persist a portable orbit view receive refs rather
   // than a second camera implementation.  The refs remain owned by the
@@ -397,8 +414,102 @@ export default function HoloEngineRuntime({
       orbitTargetRef: orbitControls.orbitTargetRef,
       orbitDistanceRef: orbitControls.orbitDistanceRef,
       orbitTargetDistanceRef: orbitControls.orbitTargetDistanceRef,
+      focusOnTarget: (...args) => orbitControlsRef.current?.focusOnTarget?.(...args),
+      cancelFocusTransition: (...args) => orbitControlsRef.current?.cancelFocusTransition?.(...args),
     });
   }, [onCameraStateReady, orbitControls.orbitTargetRef, orbitControls.orbitDistanceRef]);
+
+  // Double-click ray pick on Gaussians in orbit mode: immediately switches orbit center
+  // and orbit distance to the picked 3D Gaussian and smoothly pans the camera to match.
+  const pickSeqRef = useRef(0);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !isOrbitMode || !sceneManager) return;
+
+    const handleDoubleClick = async (event) => {
+      if (event.target !== canvas || event.button !== 0 || event.defaultPrevented) return;
+      const oc = orbitControlsRef.current;
+      if (oc?.hasDragged?.current || oc?.wasRecentlyDragged?.(250)) return;
+      const cam = cameraRef.current;
+      if (!cam) return;
+
+      const view = cam.viewMatrix;
+      const proj = cam.projectionMatrix;
+      const mapped = clientPointToRay(canvas, event.clientX, event.clientY, view, proj);
+      if (!mapped) return;
+
+      const projFx = Math.abs((proj?.[0] ?? 0) * mapped.width * 0.5);
+      const fx = projFx > 0 ? projFx : mapped.width * 0.5;
+      // 6 CSS-px pick radius scaled into framebuffer pixels, matching ColmapVisualizer point hover
+      const hitRadiusPx = Math.max(3, 6 * Math.max(mapped.scaleX, mapped.scaleY));
+      const tanHalfAngle = hitRadiusPx / fx;
+      const pickTime = renderPipelineRef.current?._frameTargetTime
+        ?? (typeof timeSourceRef.current?.current === 'number' ? timeSourceRef.current.current : controlledTimeRef.current ?? 0.5);
+
+      const seq = ++pickSeqRef.current;
+      const objects = sceneManager.getAllObjects().filter(o => o.loaded && o.worker);
+      if (objects.length === 0) return;
+
+      const pickOne = (obj) => new Promise((resolve) => {
+        const modelMatrix = (obj.position && obj.rotation && obj.scale)
+          ? obj.getModelMatrix(createTransformMatrix)
+          : null;
+        const invModel = modelMatrix ? invert4(modelMatrix) : null;
+        const localRay = invModel ? transformRayByMatrix(mapped.ray, invModel) : mapped.ray;
+        if (!localRay) { resolve(null); return; }
+
+        const reqId = `${seq}:${obj.id}`;
+        let settled = false;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          obj.worker?.removeEventListener?.('message', onMsg);
+          resolve(value);
+        };
+        const onMsg = (msgEvent) => {
+          const res = msgEvent.data?.pickResult;
+          if (!res || res.requestId !== reqId) return;
+          if (!res.hit) { finish(null); return; }
+          const worldPos = modelMatrix ? transformPointByMatrix(res.hit.position, modelMatrix) : res.hit.position;
+          const dx = worldPos[0] - mapped.ray.origin[0];
+          const dy = worldPos[1] - mapped.ray.origin[1];
+          const dz = worldPos[2] - mapped.ray.origin[2];
+          const worldT = dx * mapped.ray.direction[0] + dy * mapped.ray.direction[1] + dz * mapped.ray.direction[2];
+          finish(worldT > 0 ? { position: worldPos, t: worldT, index: res.hit.index } : null);
+        };
+        const timer = setTimeout(() => finish(null), 1500);
+        obj.worker.addEventListener('message', onMsg);
+        obj.worker.postMessage({
+          pickRay: {
+            requestId: reqId,
+            origin: localRay.origin,
+            direction: localRay.direction,
+            tanHalfAngle,
+            minRadius: 0.001,
+            minT: 0.05,
+            time: pickTime,
+          },
+        });
+      });
+
+      const hits = await Promise.all(objects.map(pickOne));
+      if (seq !== pickSeqRef.current) return;
+      let best = null;
+      for (const h of hits) {
+        if (h && (!best || h.t < best.t)) best = h;
+      }
+      if (!best) return;
+      orbitControlsRef.current?.focusOnTarget(best.position, { smooth: true });
+      invalidateRef.current();
+    };
+
+    canvas.addEventListener('dblclick', handleDoubleClick);
+    return () => {
+      pickSeqRef.current += 1;
+      canvas.removeEventListener('dblclick', handleDoubleClick);
+    };
+  }, [canvasRef, isOrbitMode, sceneManager]);
 
   // 加载所有场景对象相关的 refs
   const loadingRef = useRef(new Set());
@@ -465,7 +576,7 @@ export default function HoloEngineRuntime({
         // 4DGS 对象（默认）
         renderObj.renderType = RenderType['4DGS'];
         renderObj.ftgsMetadata = sceneObj.ftgsMetadata;
-        for (const key of ['gaussStridePixels', 'precisionVariant', 'representation', 'colorEncoding', 'shDegree', 'opacityFloor', 'kirivHeader', 'gaussianCount', 'textureWidth', 'textureHeight']) renderObj[key] = sceneObj[key];
+        for (const key of ['gaussStridePixels', 'precisionVariant', 'representation', 'sourceFormat', 'colorEncoding', 'shDegree', 'opacityFloor', 'kirivHeader', 'k4dHeader', 'k4dTimeStart', 'k4dTimeSpan', 'k4dCullMode', 'k4dCullThreshold', 'k4dColorClamp', 'k4dDepthFade', 'quadTailSigma', 'gaussianCount', 'textureWidth', 'textureHeight']) renderObj[key] = sceneObj[key];
         renderObj.texture = sceneObj.texture;
         renderObj.indexBuffer = sceneObj.indexBuffer;
         renderObj.vertexCount = sceneObj.vertexCount || 0;
@@ -531,6 +642,17 @@ export default function HoloEngineRuntime({
 
   // 加载所有场景对象
   const { loadSplatFile } = useSplatLoader();
+  const downloadProgressRef = useRef(onDownloadProgress);
+  downloadProgressRef.current = onDownloadProgress;
+  const modelLifetime = useMemo(() => ({ active: false, controllers: new Set() }), [gl, sceneManager]);
+  useEffect(() => {
+    modelLifetime.active = true;
+    return () => {
+      modelLifetime.active = false;
+      for (const controller of modelLifetime.controllers) controller.abort();
+      modelLifetime.controllers.clear();
+    };
+  }, [modelLifetime]);
   
   // 检查所有对象是否真正加载完成
   const checkAllLoaded = useCallback(() => {
@@ -622,6 +744,17 @@ export default function HoloEngineRuntime({
         obj.loading = true;
         loadingRef.current.add(obj.id);
         workerReadyRef.current.set(obj.id, false); // 初始状态：Worker未就绪
+        const controller = new AbortController();
+        modelLifetime.controllers.add(controller);
+        const downloadOptions = {
+          signal: controller.signal,
+          refresh: modelRefresh,
+          onProgress: value => {
+            if (modelLifetime.active && !controller.signal.aborted) {
+              downloadProgressRef.current?.({ ...value, modelUrl: obj.modelUrl, objectId: obj.id });
+            }
+          },
+        };
         
         try {
           // 根据asset的type字段判断类型（优先），如果没有type则根据文件扩展名推断
@@ -664,7 +797,8 @@ export default function HoloEngineRuntime({
             // PLY is an input format, not a static render-type guarantee. This
             // also permits explicitly requested 4dgs + native .ftgs.ply URLs.
             const { loadPlyFile } = await import('../hooks/usePlyLoader');
-            const textureData = await loadPlyFile(obj.modelUrl);
+            const textureData = await loadPlyFile(obj.modelUrl, downloadOptions);
+            if (!modelLifetime.active || controller.signal.aborted) { obj.loading = false; return; }
             
             if (textureData && gl) {
               obj.plyRenderType = plyRenderType(textureData);
@@ -676,6 +810,7 @@ export default function HoloEngineRuntime({
                 textureData,
                 targetObject: obj,
                 onFirstDepthSort: (vertexCount) => {
+                  if (!modelLifetime.active) return;
                   workerReadyRef.current.set(obj.id, true);
                   console.log(`[HoloEngineRuntime] ${obj.plyRenderType === '4dgs' ? 'FTGS 4DGS' : '3DGS'} Worker 第一次深度排序完成: ${obj.id.substring(0, 8)}... (${vertexCount} 顶点)`);
                   // Like 4DGS, publish asynchronous readiness to the existing
@@ -689,6 +824,7 @@ export default function HoloEngineRuntime({
                 },
                 onWorkerError: (err) => {
                   console.error(`[HoloEngineRuntime] Worker 错误 (${obj.id}):`, err);
+                  if (modelLifetime.active) onError?.(err);
                 },
                 onWebGLError: (error, errorName) => {
                   console.error(`[HoloEngineRuntime] Worker 消息处理时 WebGL 错误:`, error, errorName);
@@ -722,7 +858,8 @@ export default function HoloEngineRuntime({
             }
           } else {
             // 加载 4DGS splat 对象（默认）
-            const textureData = await loadSplatFile(obj.modelUrl, { color: [0, 0, 0], intensity: 0, tolerance: 0 });
+            const textureData = await loadSplatFile(obj.modelUrl, { color: [0, 0, 0], intensity: 0, tolerance: 0 }, downloadOptions);
+            if (!modelLifetime.active || controller.signal.aborted) { obj.loading = false; return; }
             
             if (textureData && gl) {
               // 使用高度封装的工具函数加载splat对象
@@ -731,6 +868,7 @@ export default function HoloEngineRuntime({
                 textureData,
                 targetObject: obj,
                 onFirstDepthSort: (vertexCount) => {
+                  if (!modelLifetime.active) return;
                   // 第一次深度排序完成时的回调
                   workerReadyRef.current.set(obj.id, true);
                   
@@ -746,6 +884,7 @@ export default function HoloEngineRuntime({
                 },
                 onWorkerError: (err) => {
                   console.error(`[HoloEngineRuntime] Worker 错误 (${obj.id}):`, err);
+                  if (modelLifetime.active) onError?.(err);
                 },
                 onWebGLError: (error, errorName) => {
                   console.error(`[HoloEngineRuntime] Worker 消息处理时 WebGL 错误:`, error, errorName);
@@ -770,6 +909,7 @@ export default function HoloEngineRuntime({
             }
           }
         } catch (err) {
+          if (!modelLifetime.active || controller.signal.aborted) { obj.loading = false; return; }
           console.error(`[HoloEngineRuntime] 加载对象 ${obj.id} 失败:`, err);
           obj.loading = false;
           loadingRef.current.delete(obj.id);
@@ -778,6 +918,8 @@ export default function HoloEngineRuntime({
             onError(err);
           }
           checkAllLoaded(); // 即使出错也要检查，避免永远显示loading
+        } finally {
+          modelLifetime.controllers.delete(controller);
         }
       }
       
@@ -796,7 +938,7 @@ export default function HoloEngineRuntime({
         loadCompleteCheckRef.current = null;
       }
     };
-  }, [gl, sceneManager, loadSplatFile, getDefaultCamera, onLoadComplete, onError, sceneVersion, checkAllLoaded]);
+  }, [gl, sceneManager, loadSplatFile, getDefaultCamera, onLoadComplete, onError, sceneVersion, checkAllLoaded, modelLifetime, modelRefresh]);
 
   const lastFrameTimeRef = useRef(performance.now());
 
@@ -829,11 +971,12 @@ export default function HoloEngineRuntime({
       }
     }
 
-    // 更新相机输入（业务逻辑：用户交互）
+    // 更新相机输入（业务逻辑：用户交互；或正在进行的双击平滑对焦过渡）
     const now = performance.now();
     const deltaTime = (now - lastFrameTimeRef.current) / 1000;
     lastFrameTimeRef.current = now;
-    if (!suspendedRef.current) cameraInputRef.current(Math.min(deltaTime, 0.1));
+    const transitionRunning = isOrbitMode && orbitControlsRef.current?.isFocusTransitionActive?.();
+    if (!suspendedRef.current || transitionRunning) cameraInputRef.current(Math.min(deltaTime, 0.1));
 
     // 更新渲染管线的视图矩阵和相机
     const pipeline = renderPipelineRef.current;
@@ -880,8 +1023,10 @@ export default function HoloEngineRuntime({
       objectOrder // 对象顺序列表（按hierarchy顺序）
     );
 
-    if (!suspendedRef.current) animationFrameRef.current = requestAnimationFrame(render);
-  }, [canvasRef, sceneManager]);
+    if (!suspendedRef.current || (isOrbitMode && orbitControlsRef.current?.isFocusTransitionActive?.())) {
+      animationFrameRef.current = requestAnimationFrame(render);
+    }
+  }, [canvasRef, sceneManager, isOrbitMode]);
 
   // 启动渲染循环
   useEffect(() => {

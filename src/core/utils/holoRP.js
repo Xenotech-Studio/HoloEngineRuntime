@@ -72,6 +72,8 @@ export class RenderableObject {
     this.positionBuffer = null;   // WebGLBuffer (position x,y,z) - 用于LINES
     this.colorBuffer = null;      // WebGLBuffer (color r,g,b) - 用于LINES
     this.linesVertexCount = 0;    // 顶点数（线段数 * 2）
+    this.renderBeforePointCloud = false; // 是否在点云之前绘制（如 3D 轨迹线，使同位置点云优先遮挡轨迹）
+    this.depthBias = 0.0;         // 相机视线方向相对深度偏移（>=0，仅 LINES 生效，避免同位置点/线 z-fighting）
 
     // POINT_CLOUD 相关资源（每点 xyz + rgb，instanced quad）
     this.pointPositionBuffer = null;  // WebGLBuffer (N × x,y,z)
@@ -410,9 +412,9 @@ export class HoloRP {
     this.depthGamma = gamma !== undefined && gamma !== null ? Math.max(0.1, Math.min(5.0, gamma)) : 1.5;
   }
 
-  /** Tail radius in vPosition units, capped at the existing 2-sigma quad. */
+  /** Tail radius in vPosition units (default 2-sigma, up to 4-sigma for K4D parity). */
   setQuadTailSigma(sigma) {
-    this.quadTailSigma = Number.isFinite(sigma) && sigma > 0 ? Math.min(2, sigma) : 2;
+    this.quadTailSigma = Number.isFinite(sigma) && sigma > 0 ? Math.min(4, sigma) : 2;
   }
 
   /** 4D temporal opacity cutoff, independent of center/depth opacity thresholds. */
@@ -561,7 +563,6 @@ export class HoloRP {
 
     this._frameSnapshots = new Map();
     this._frameTargetTime = this._resolveFourDGaussianTimeUniform();
-    this._singleView = views.length === 1;
 
     // 为每个视图渲染
     for (const viewInfo of views) {
@@ -635,7 +636,8 @@ export class HoloRP {
       
       const gsObjects = [];  // 4DGS和3DGS对象
       const meshObjects = [];
-      const lineObjects = [];
+      const prePointLineObjects = [];
+      const postPointLineObjects = [];
       const pointCloudObjects = [];
 
       for (const obj of objects) {
@@ -644,7 +646,11 @@ export class HoloRP {
         } else if (obj.renderType === RenderType.MESH) {
           meshObjects.push(obj);
         } else if (obj.renderType === RenderType.LINES) {
-          lineObjects.push(obj);
+          if (obj.renderBeforePointCloud === true) {
+            prePointLineObjects.push(obj);
+          } else {
+            postPointLineObjects.push(obj);
+          }
         } else if (obj.renderType === RenderType.POINT_CLOUD) {
           pointCloudObjects.push(obj);
         }
@@ -745,6 +751,12 @@ export class HoloRP {
         }
       }
 
+      // 绘制需在点云之前的 LINES 对象（如 3D 轨迹线：写入真实深度以保留前景遮挡远景，
+      // 并在同位置深度相等/微小偏移时由后绘制的点云优先遮盖）
+      if (prePointLineObjects.length > 0 && this.linesProgram && this.linesUniforms) {
+        this._renderLines(prePointLineObjects, viewMatrix, projectionMatrix);
+      }
+
       // 渲染点云（纯色 quad，无混合，在 4DGS/3DGS 之前）
       if (pointCloudObjects.length > 0 && this.pointCloudProgram && this.pointCloudUniforms) {
         this._renderPointCloud(pointCloudObjects, viewMatrix, projectionMatrix, viewInfo);
@@ -767,9 +779,9 @@ export class HoloRP {
           this.splat3DGSProgram, this.splat3DGSUniforms, this.splat3DGSAttributes, viewInfo, false);
       }
 
-      // 绘制 LINES 对象（相机锥体、连线等）
-      if (lineObjects.length > 0 && this.linesProgram && this.linesUniforms) {
-        this._renderLines(lineObjects, viewMatrix, projectionMatrix);
+      // 绘制 LINES 对象（相机锥体、匹配连线等）
+      if (postPointLineObjects.length > 0 && this.linesProgram && this.linesUniforms) {
+        this._renderLines(postPointLineObjects, viewMatrix, projectionMatrix);
       }
 
       // 绘制坐标轴和网格（如果启用）- 只在第一个视图绘制（避免重复）
@@ -947,15 +959,11 @@ export class HoloRP {
           if (onUpdateWorker) onUpdateWorker(obj.id, obj.worker, snapshot.viewProj, snapshot.time);
         }
       }
-      const accepted = sortOwner.acceptedSort?.snapshot;
-      // Canvas draws the complete accepted version. XR retains per-eye camera
-      // matrices; both eyes share the single first-eye sorting request.
-      const draw = this._singleView && accepted ? accepted : snapshot;
-      if (uniforms.view) gl.uniformMatrix4fv(uniforms.view, false, this._singleView ? draw.view : viewMatrix);
-      if (uniforms.projection) gl.uniformMatrix4fv(uniforms.projection, false, this._singleView ? draw.projection : projectionMatrix);
-      if (uniforms.time && is4DGS) gl.uniform1f(uniforms.time, accepted?.time ?? snapshot.time);
-      if (uniforms.focal) gl.uniform2f(uniforms.focal, this._singleView ? draw.fx : viewInfo.fx, this._singleView ? draw.fy : viewInfo.fy);
-      if (uniforms.viewport) gl.uniform2f(uniforms.viewport, this._singleView ? draw.width : viewInfo.viewport.width, this._singleView ? draw.height : viewInfo.viewport.height);
+      // Camera uniforms above belong to this view, just like the axes and
+      // other geometry. Only the animation time follows the uploaded order.
+      if (uniforms.time && is4DGS) {
+        gl.uniform1f(uniforms.time, sortOwner.acceptedSort?.snapshot.time ?? snapshot.time);
+      }
       const stencilValue = i + 1;
       
       gl.stencilFunc(gl.ALWAYS, stencilValue, 0xFF);
@@ -975,7 +983,7 @@ export class HoloRP {
       gl.depthFunc(gl.LEQUAL);
       gl.depthMask(false);
       // 两遍共享上面提交的快照；绘制不再生成 time 或发送排序请求。
-      this._renderSplat(obj, draw.model, program, uniforms, attributes, is4DGS);
+      this._renderSplat(obj, snapshot.model, program, uniforms, attributes, is4DGS);
 
       // 第二遍为与 mesh/点云混合提供 GS 深度；首页仅有单个 GS，可省去此遍。
       if (this.depthWritePassEnabled) {
@@ -984,7 +992,7 @@ export class HoloRP {
         }
         gl.depthFunc(gl.LEQUAL);
         gl.depthMask(true);
-        this._renderSplat(obj, draw.model, program, uniforms, attributes, is4DGS);
+        this._renderSplat(obj, snapshot.model, program, uniforms, attributes, is4DGS);
       }
       // 保持退出时的深度写入状态，供后续绘制和下一帧清屏使用。
       gl.depthMask(true);
@@ -1032,15 +1040,28 @@ export class HoloRP {
       // textureSize in the shader, never the file's declared dimensions.
       if (is4DGS) {
         const kiriv = obj.precisionVariant === 'kiriv_f32';
+        const isK4D = obj.sourceFormat === 'k4d' || obj.representation === 'k4d';
         const strideP = kiriv ? 32 : obj.gaussStridePixels === 8 ? 8 : 4;
         const useHp = obj.precisionVariant === 'hp_scale_rot';
         for (const [name, value] of Object.entries({ kiriv: kiriv ? 1 : 0,
           freetimegs: kiriv && obj.representation === 'freetimegs' ? 1 : 0,
           kirivSH: kiriv && obj.colorEncoding === 'sh' ? 1 : 0,
-          kirivSHDegree: kiriv ? obj.shDegree : 0 })) {
+          kirivSHDegree: kiriv ? obj.shDegree : 0,
+          k4d: isK4D ? 1 : 0,
+          k4dCullMode: isK4D ? (obj.k4dCullMode ?? 0) : 0,
+          k4dColorClamp: isK4D ? (obj.k4dColorClamp ?? 1) : 1,
+          k4dDepthFade: isK4D && obj.k4dDepthFade ? 1 : 0 })) {
           if (activeUniforms[name] !== undefined && activeUniforms[name] !== null) gl.uniform1i(activeUniforms[name], value);
         }
-        if (activeUniforms.kirivOpacityFloor !== undefined && activeUniforms.kirivOpacityFloor !== null) gl.uniform1f(activeUniforms.kirivOpacityFloor, kiriv ? obj.opacityFloor : 0);
+        if (activeUniforms.kirivOpacityFloor !== undefined && activeUniforms.kirivOpacityFloor !== null) gl.uniform1f(activeUniforms.kirivOpacityFloor, kiriv ? (obj.opacityFloor ?? 0) : 0);
+        if (activeUniforms.k4dTimeStart !== undefined && activeUniforms.k4dTimeStart !== null) gl.uniform1f(activeUniforms.k4dTimeStart, isK4D ? (obj.k4dTimeStart ?? 0) : 0);
+        if (activeUniforms.k4dTimeSpan !== undefined && activeUniforms.k4dTimeSpan !== null) gl.uniform1f(activeUniforms.k4dTimeSpan, isK4D ? (obj.k4dTimeSpan ?? 1) : 1);
+        if (activeUniforms.k4dCullThreshold !== undefined && activeUniforms.k4dCullThreshold !== null) gl.uniform1f(activeUniforms.k4dCullThreshold, isK4D ? (obj.k4dCullThreshold ?? 0) : 0);
+        if (isK4D && Number.isFinite(obj.quadTailSigma) && obj.quadTailSigma > 0 && activeUniforms.quadTailSigma !== undefined && activeUniforms.quadTailSigma !== null) {
+          gl.uniform1f(activeUniforms.quadTailSigma, Math.min(4, obj.quadTailSigma));
+        } else if (activeUniforms.quadTailSigma !== undefined && activeUniforms.quadTailSigma !== null) {
+          gl.uniform1f(activeUniforms.quadTailSigma, this.quadTailSigma);
+        }
         if (activeUniforms.strideColShift !== undefined && activeUniforms.strideColShift !== null) {
           gl.uniform1i(activeUniforms.strideColShift, Math.log2(strideP));
         }
@@ -1358,22 +1379,6 @@ export class HoloRP {
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(true);
-    
-    // 检查是否需要启用混合（如果有 alpha < 1.0 的对象）
-    let needsBlend = false;
-    for (const obj of objects) {
-      if (obj.isReady() && obj.alpha !== undefined && obj.alpha < 1.0) {
-        needsBlend = true;
-        break;
-      }
-    }
-    
-    if (needsBlend) {
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    } else {
-      gl.disable(gl.BLEND);
-    }
 
     if (uniforms.projection && projectionMatrix) {
       gl.uniformMatrix4fv(uniforms.projection, false, projectionMatrix);
@@ -1396,19 +1401,36 @@ export class HoloRP {
         continue;
       }
 
+      const alpha = typeof obj.alpha === 'number' && Number.isFinite(obj.alpha) ? obj.alpha : 1.0;
+      if (alpha < 1.0) {
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      } else {
+        gl.disable(gl.BLEND);
+      }
+
       const model = obj.getModelMatrix();
       if (uniforms.model) {
         gl.uniformMatrix4fv(uniforms.model, false, model);
       }
       if (uniforms.alpha !== null && uniforms.alpha !== undefined) {
-        const alpha = obj.alpha !== undefined ? obj.alpha : 1.0;
         gl.uniform1f(uniforms.alpha, alpha);
+      }
+      if (uniforms.depthBias !== null && uniforms.depthBias !== undefined) {
+        const bias = typeof obj.depthBias === 'number' && Number.isFinite(obj.depthBias) && obj.depthBias > 0
+          ? obj.depthBias
+          : 0.0;
+        gl.uniform1f(uniforms.depthBias, bias);
       }
 
       gl.enableVertexAttribArray(attrs.position);
       gl.enableVertexAttribArray(attrs.color);
       gl.vertexAttribPointer(attrs.position, 3, gl.FLOAT, false, 24, 0);
       gl.vertexAttribPointer(attrs.color, 3, gl.FLOAT, false, 24, 12);
+      // Attribute divisors are VAO state and can leak from an earlier instanced pass
+      // that reused the same numeric attribute locations. LINES are per-vertex.
+      gl.vertexAttribDivisor(attrs.position, 0);
+      gl.vertexAttribDivisor(attrs.color, 0);
       try {
         gl.drawArrays(gl.LINES, 0, count);
       } catch (err) {

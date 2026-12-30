@@ -20,7 +20,8 @@ export function useFpsCameraControl(
   disableLeftMouseButton = false,  // 如果为true，禁用左键转视野（仅保留右键）
   cameraSpeedMultiplier = 0.5,  // 相机移动速度倍率（由 EditorViewer 计算）
   enabled = true,  // 是否启用此控制模式
-  onFovDelta = null  // +/- 键调整 FOV 时回调 delta（度）：-1=放大(减小FOV)，+1=缩小(增大FOV)；实际状态与 clamp 由外部管理
+  onFovDelta = null, // +/- 键调整 FOV 时回调 delta（度）：-1=放大(减小FOV)，+1=缩小(增大FOV)；实际状态与 clamp 由外部管理
+  navigation = null
 ) {
   const activeKeysRef = useRef([]);
   const mouseDownRef = useRef(false);
@@ -89,11 +90,12 @@ export function useFpsCameraControl(
     }
 
     // 使用 Camera 类的 rotate 方法
-    camera.rotate(dYaw, dPitch);
+    if (navigation) camera.rotateNavigation(dYaw, dPitch);
+    else camera.rotate(dYaw, dPitch);
 
     // 同步更新 viewMatrixRef
     updateViewMatrix(camera);
-  }, [cameraRef, updateViewMatrix]);
+  }, [cameraRef, updateViewMatrix, navigation]);
 
   // 聚焦到目标位置（FPS 模式：移动相机位置并朝向目标）
   const focusOnTarget = useCallback((target) => {
@@ -117,7 +119,7 @@ export function useFpsCameraControl(
     if (!worldUpRef.current) {
       worldUpRef.current = camera.worldUp;
     }
-    const worldUp = worldUpRef.current;
+    const worldUp = navigation ? camera.worldUp : worldUpRef.current;
 
     // 计算从相机到目标的方向向量
     const toTarget = [
@@ -145,6 +147,14 @@ export function useFpsCameraControl(
     ];
 
     const forwardDir = normalize(toTarget);
+
+    if (navigation) {
+      const focusDistance = Math.max(2, Math.min(distance, 5));
+      camera.aimNavigation(forwardDir);
+      camera.position = target.map((value, i) => value - forwardDir[i] * focusDistance);
+      updateViewMatrix(camera);
+      return;
+    }
 
     // 计算水平方向（去除垂直分量）
     const worldUpComponent = dot(forwardDir, worldUp);
@@ -185,7 +195,7 @@ export function useFpsCameraControl(
 
     // 同步更新 viewMatrixRef
     updateViewMatrix(camera);
-  }, [cameraRef, updateViewMatrix]);
+  }, [cameraRef, updateViewMatrix, navigation]);
 
 
   // 根据 yaw 和 pitch 构建旋转矩阵（确保 roll=0）
@@ -322,6 +332,8 @@ export function useFpsCameraControl(
     if (!enabled) return; // 如果未启用，不注册事件监听器
     
     const handleKeyDown = (e) => {
+      if (navigation && (e.defaultPrevented || e.metaKey || e.altKey || e.ctrlKey ||
+        ['+', '=', '-', '_'].includes(e.key))) return;
       const activeElement = document.activeElement;
       if (activeElement && (activeElement.tagName === 'INPUT' || activeElement.tagName === 'TEXTAREA' || activeElement.contentEditable === 'true')) {
         return;
@@ -408,7 +420,7 @@ export function useFpsCameraControl(
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleBlur);
     };
-  }, [enabled, viewMatrixRef, camerasRef, updateViewMatrix, onCameraChange, notifyUserInput, onFovDelta]);
+  }, [enabled, viewMatrixRef, camerasRef, updateViewMatrix, onCameraChange, notifyUserInput, onFovDelta, navigation]);
 
   // 鼠标控制
   useEffect(() => {
@@ -688,9 +700,7 @@ export function useFpsCameraControl(
           console.log('[Fly Mode] 单指触摸旋转:', { dx: dx.toFixed(4), dy: dy.toFixed(4) });
         }
 
-        // 使用 Camera 类的 rotate 方法
-        cameraRef.current.rotate(dx, -dy);
-        updateViewMatrix(cameraRef.current);
+        applyYawPitchRotation(dx, -dy);
         touchStartRef.current = {
           x: e.touches[0].clientX,
           y: e.touches[0].clientY,
@@ -712,12 +722,18 @@ export function useFpsCameraControl(
           console.log('[Fly Mode] 双指触摸操作:', { dtheta: dtheta.toFixed(4), dscale: dscale.toFixed(4), dx: dx.toFixed(2), dy: dy.toFixed(2) });
         }
 
-        let inv = invert4(viewMatrixRef.current);
-        inv = rotate4(inv, dtheta, 0, 0, 1);
-        inv = translate4(inv, -dx / innerWidth, -dy / innerHeight, 0);
-        inv = translate4(inv, 0, 0, 3 * (1 - dscale));
-
-        updateViewMatrix(invert4(inv));
+        const camera = cameraRef.current;
+        if (navigation && camera instanceof Camera) {
+          camera.rollNavigation(dtheta);
+          camera.moveLocal(-dx / innerWidth, -dy / innerHeight, 3 * (1 - dscale));
+          updateViewMatrix(camera);
+        } else {
+          let inv = invert4(viewMatrixRef.current);
+          inv = rotate4(inv, dtheta, 0, 0, 1);
+          inv = translate4(inv, -dx / innerWidth, -dy / innerHeight, 0);
+          inv = translate4(inv, 0, 0, 3 * (1 - dscale));
+          updateViewMatrix(invert4(inv));
+        }
         touchStartRef.current = {
           x: e.touches[0].clientX,
           y: e.touches[0].clientY,
@@ -741,7 +757,7 @@ export function useFpsCameraControl(
       canvas.removeEventListener('touchmove', handleTouchMove);
       canvas.removeEventListener('touchend', handleTouchEnd);
     };
-  }, [enabled, canvasRef, viewMatrixRef, updateViewMatrix, notifyUserInput]);
+  }, [enabled, canvasRef, viewMatrixRef, updateViewMatrix, notifyUserInput, applyYawPitchRotation, navigation]);
 
   // 在渲染循环中处理键盘输入（使用 Camera 类）
   const updateCameraFromInput = useCallback((deltaTime) => {
@@ -760,28 +776,33 @@ export function useFpsCameraControl(
     }
 
     const camera = cameraRef.current;
-    const shiftKey = activeKeysRef.current.includes('Shift') || 
-                     activeKeysRef.current.includes('ShiftLeft') || 
-                     activeKeysRef.current.includes('ShiftRight');
+    const viewerInput = navigation?.controls();
+    const keys = navigation?.keys ?? new Set(activeKeysRef.current);
+    const shiftKey = keys.has('Shift') ||
+                     keys.has('ShiftLeft') ||
+                     keys.has('ShiftRight');
 
-    const hasWASD = activeKeysRef.current.includes('KeyA') || 
-                    activeKeysRef.current.includes('KeyD') || 
-                    activeKeysRef.current.includes('KeyW') || 
-                    activeKeysRef.current.includes('KeyS');
-    const hasSpace = activeKeysRef.current.includes('Space');
-    const hasShiftAlt = shiftKey || 
-                        activeKeysRef.current.includes('AltLeft') || 
-                        activeKeysRef.current.includes('AltRight');
-    const hasArrowKeys = activeKeysRef.current.includes('ArrowUp') ||
-                         activeKeysRef.current.includes('ArrowDown') ||
-                         activeKeysRef.current.includes('ArrowLeft') ||
-                         activeKeysRef.current.includes('ArrowRight');
+    const hasWASD = keys.has('KeyA') ||
+                    keys.has('KeyD') ||
+                    keys.has('KeyW') ||
+                    keys.has('KeyS');
+    const hasSpace = keys.has('Space');
+    const hasShiftAlt = viewerInput?.descending ?? (shiftKey || keys.has('AltLeft') || keys.has('AltRight'));
+    const hasArrowKeys = keys.has('ArrowUp') ||
+                         keys.has('ArrowDown') ||
+                         keys.has('ArrowLeft') ||
+                         keys.has('ArrowRight');
     
     if (hasWASD || hasSpace || hasShiftAlt || hasArrowKeys) {
       notifyUserInput(true);
     }
 
-    const speedMultiplier = cameraSpeedMultiplierRef.current;
+    if (viewerInput?.roll && deltaTime) {
+      camera.rollNavigation(viewerInput.roll * deltaTime * Math.PI / 2);
+      updateViewMatrix(camera);
+      notifyUserInput(true);
+    }
+    const speedMultiplier = cameraSpeedMultiplierRef.current * (viewerInput?.speed ?? 1);
     const moveSpeed = speedMultiplier * deltaTime * 60;
     const verticalSpeedMultiplier = 0.5; // 上下移动（空格/Alt）相对水平 WASD 的倍率
     const verticalMoveSpeed = moveSpeed * verticalSpeedMultiplier;
@@ -790,24 +811,24 @@ export function useFpsCameraControl(
     const moveActions = [];
 
     // W/S：前进/后退
-    if (activeKeysRef.current.includes('KeyW')) {
+    if (keys.has('KeyW')) {
       camera.moveLocal(0, 0, moveSpeed);
       moved = true;
       moveActions.push('前进');
     }
-    if (activeKeysRef.current.includes('KeyS')) {
+    if (keys.has('KeyS')) {
       camera.moveLocal(0, 0, -moveSpeed);
       moved = true;
       moveActions.push('后退');
     }
 
     // A/D：左移/右移
-    if (activeKeysRef.current.includes('KeyA')) {
+    if (keys.has('KeyA')) {
       camera.moveLocal(-moveSpeed, 0, 0);
       moved = true;
       moveActions.push('左移');
     }
-    if (activeKeysRef.current.includes('KeyD')) {
+    if (keys.has('KeyD')) {
       camera.moveLocal(moveSpeed, 0, 0);
       moved = true;
       moveActions.push('右移');
@@ -815,7 +836,7 @@ export function useFpsCameraControl(
 
     // 空格：上升（使用 verticalMoveSpeed）
     if (hasSpace) {
-      const worldUp = worldUpRef.current || camera.worldUp;
+      const worldUp = navigation ? camera.worldUp : worldUpRef.current || camera.worldUp;
       camera.moveWorld(-worldUp[0] * verticalMoveSpeed, -worldUp[1] * verticalMoveSpeed, -worldUp[2] * verticalMoveSpeed);
       moved = true;
       moveActions.push('上升');
@@ -823,7 +844,7 @@ export function useFpsCameraControl(
 
     // Shift / Alt：下降（使用 verticalMoveSpeed）
     if (hasShiftAlt) {
-      const worldUp = worldUpRef.current || camera.worldUp;
+      const worldUp = navigation ? camera.worldUp : worldUpRef.current || camera.worldUp;
       camera.moveWorld(worldUp[0] * verticalMoveSpeed, worldUp[1] * verticalMoveSpeed, worldUp[2] * verticalMoveSpeed);
       moved = true;
       moveActions.push('下降');
@@ -842,16 +863,16 @@ export function useFpsCameraControl(
     let dYaw = 0;
     let dPitch = 0;
     
-    if (activeKeysRef.current.includes('ArrowLeft')) {
+    if (keys.has('ArrowLeft')) {
       dYaw -= rotateSpeed;
     }
-    if (activeKeysRef.current.includes('ArrowRight')) {
+    if (keys.has('ArrowRight')) {
       dYaw += rotateSpeed;
     }
-    if (activeKeysRef.current.includes('ArrowUp')) {
+    if (keys.has('ArrowUp')) {
       dPitch -= rotateSpeed;
     }
-    if (activeKeysRef.current.includes('ArrowDown')) {
+    if (keys.has('ArrowDown')) {
       dPitch += rotateSpeed;
     }
     
@@ -861,12 +882,12 @@ export function useFpsCameraControl(
     }
 
     // 焦距调整
-    if (activeKeysRef.current.includes('BracketLeft')) {
+    if (keys.has('BracketLeft')) {
       camera.fx /= 1.01;
       camera.fy /= 1.01;
       camera.moveLocal(0, 0, 0.1);
     }
-    if (activeKeysRef.current.includes('BracketRight')) {
+    if (keys.has('BracketRight')) {
       camera.fx *= 1.01;
       camera.fy *= 1.01;
       camera.moveLocal(0, 0, -0.1);
@@ -896,7 +917,9 @@ export function useFpsCameraControl(
         hasGamepadInput = true;
       }
       if (gamepad.buttons[12]?.pressed || gamepad.buttons[13]?.pressed) {
-        camera.moveWorld(0, -verticalMoveSpeed * (gamepad.buttons[12]?.pressed - gamepad.buttons[13]?.pressed), 0);
+        const amount = -verticalMoveSpeed * (gamepad.buttons[12]?.pressed - gamepad.buttons[13]?.pressed);
+        const up = navigation ? camera.worldUp : [0, 1, 0];
+        camera.moveWorld(...up.map(value => value * amount));
         hasGamepadInput = true;
       }
       if (gamepad.buttons[14]?.pressed || gamepad.buttons[15]?.pressed) {
@@ -904,11 +927,11 @@ export function useFpsCameraControl(
         hasGamepadInput = true;
       }
       if (Math.abs(gamepad.axes[2]) > axisThreshold) {
-        camera.rotate(rotateSpeed * gamepad.axes[2], 0);
+        applyYawPitchRotation(rotateSpeed * gamepad.axes[2], 0);
         hasGamepadInput = true;
       }
       if (Math.abs(gamepad.axes[3]) > axisThreshold) {
-        camera.rotate(0, -rotateSpeed * gamepad.axes[3]);
+        applyYawPitchRotation(0, -rotateSpeed * gamepad.axes[3]);
         hasGamepadInput = true;
       }
       // 注意：tilt (roll) 在 FPS 模式下通常不使用
@@ -920,7 +943,7 @@ export function useFpsCameraControl(
 
     // 同步更新 viewMatrixRef
     updateViewMatrix(camera);
-  }, [enabled, cameraRef, updateViewMatrix, notifyUserInput, applyYawPitchRotation, cameraSpeedMultiplier]);
+  }, [enabled, cameraRef, updateViewMatrix, notifyUserInput, applyYawPitchRotation, cameraSpeedMultiplier, navigation]);
 
   return {
     updateCameraFromInput,

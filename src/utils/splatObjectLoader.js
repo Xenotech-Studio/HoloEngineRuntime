@@ -21,7 +21,8 @@ export function createSplatWorker(textureBuffer, onMessage, onError, gaussStride
   if (onError) worker.onerror = onError;
   postDepthSortData(worker, { texture: textureBuffer, remaining: 0, gaussStridePixels,
     vertexCount: metadata.gaussianCount, precisionVariant: metadata.precisionVariant,
-    representation: metadata.representation });
+    representation: metadata.representation,
+    timeStart: metadata.k4dTimeStart, timeSpan: metadata.k4dTimeSpan });
   return worker;
 }
 
@@ -141,7 +142,7 @@ export function loadAndSetupSplatObject({ gl, textureData, targetObject, onFirst
     targetObject.worker = worker;
     targetObject.gaussStridePixels = gaussStridePixels;
     targetObject.precisionVariant = precisionVariant;
-    for (const key of ['representation', 'colorEncoding', 'shDegree', 'opacityFloor', 'kirivHeader', 'gaussianCount']) targetObject[key] = textureData[key];
+    for (const key of ['representation', 'sourceFormat', 'colorEncoding', 'shDegree', 'opacityFloor', 'kirivHeader', 'k4dHeader', 'k4dTimeStart', 'k4dTimeSpan', 'k4dCullMode', 'k4dCullThreshold', 'k4dColorClamp', 'k4dDepthFade', 'quadTailSigma', 'gaussianCount']) targetObject[key] = textureData[key];
   }
   return {
     texture,
@@ -153,7 +154,9 @@ export function loadAndSetupSplatObject({ gl, textureData, targetObject, onFirst
     gaussStridePixels,
     precisionVariant,
     representation: textureData.representation,
+    sourceFormat: textureData.sourceFormat,
     kirivHeader: textureData.kirivHeader,
+    k4dHeader: textureData.k4dHeader,
   };
 }
 
@@ -172,8 +175,13 @@ export function loadSplatObject({ gl, textureData, onWorkerMessage, onWorkerErro
     textureWidth: textureData.width,
     textureHeight: textureData.height,
     gaussStridePixels, precisionVariant: textureData.precisionVariant,
-    representation: textureData.representation, colorEncoding: textureData.colorEncoding,
+    representation: textureData.representation, sourceFormat: textureData.sourceFormat,
+    colorEncoding: textureData.colorEncoding,
     shDegree: textureData.shDegree, opacityFloor: textureData.opacityFloor,
-    kirivHeader: textureData.kirivHeader, gaussianCount: textureData.gaussianCount
+    kirivHeader: textureData.kirivHeader, k4dHeader: textureData.k4dHeader,
+    k4dTimeStart: textureData.k4dTimeStart, k4dTimeSpan: textureData.k4dTimeSpan,
+    k4dCullMode: textureData.k4dCullMode, k4dCullThreshold: textureData.k4dCullThreshold,
+    k4dColorClamp: textureData.k4dColorClamp, k4dDepthFade: textureData.k4dDepthFade,
+    quadTailSigma: textureData.quadTailSigma, gaussianCount: textureData.gaussianCount
   };
 }

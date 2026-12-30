@@ -181,3 +181,82 @@ test('recreated render objects keep monotonically increasing worker-owned reques
   draw(0.2); draw(0.3);
   assert.deepEqual(sent.map(message => message.snapshot.requestId), [1, 2]);
 });
+
+test('both Gaussian passes use the current geometry while indices and 4D time wait together', () => {
+  const { Pipeline, identity4 } = loadPipeline();
+  const loader = handlerHarness();
+  const owner = loader.targetObject;
+  owner._nextSortRequestId = 1;
+  const targetTime = 0.8;
+  const acceptedTime = 0.2;
+  const changed = (index, value) => Object.assign(identity4(), { [index]: value });
+  const oldView = changed(12, -2);
+  const view = changed(12, -5);
+  const projection = changed(0, 2);
+  const model = changed(13, 4);
+  const sent = [], draws = [];
+  const state = {};
+  const pipeline = Object.create(Pipeline.prototype);
+  const record = (name, ...value) => { state[name] = value; };
+  pipeline.gl = new Proxy({
+    uniformMatrix4fv: (name, _, value) => record(name, ...value),
+    uniform2f: record, uniform1f: record, uniform1i: record,
+  }, { get: (target, key) => target[key] || (() => {}) });
+  pipeline.depthWritePassEnabled = true;
+  pipeline._singleView = true;
+  pipeline._frameTargetTime = targetTime;
+  pipeline._renderSplat = (rendered, currentModel) => {
+    if (rendered.sortSource.ready) draws.push({ ...state, model: [...currentModel] });
+  };
+  const object = {
+    sortSource: owner, getModelMatrix: () => model,
+    worker: { postMessage: message => sent.push(message) },
+  };
+  const uniforms = Object.fromEntries(['view', 'projection', 'focal', 'viewport', 'time', 'depthWriteOnly']
+    .map(name => [name, name]));
+  const draw = (is4DGS = true) => {
+    pipeline._frameSnapshots = new Map();
+    pipeline._renderGSObjects([object], view, projection, null, {}, uniforms, {},
+      { viewport: { width: 180, height: 110 }, fx: 90, fy: 55 }, is4DGS);
+  };
+  draw();
+  assert.equal(draws.length, 0, 'preserve first-sort readiness');
+
+  const old = { requestId: 1, time: acceptedTime, view: oldView,
+    projection: identity4(), model: identity4(), width: 100, height: 100, fx: 50, fy: 50 };
+  loader.send({ requestId: 1, snapshot: old, orderId: 1, depthIndex: new Uint32Array([1, 0]), vertexCount: 2 });
+  draw();
+  assert.deepEqual(loader.uploads, [[1, 0]]);
+  assert.deepEqual(draws, [0, 1].map(depthWriteOnly => ({
+    view, projection, focal: [90, 55], viewport: [180, 110],
+    time: [acceptedTime], depthWriteOnly: [depthWriteOnly], model,
+  })));
+
+  const request = sent.at(-1).snapshot;
+  loader.send({ requestId: request.requestId, snapshot: request, orderId: 2,
+    depthIndex: new Uint32Array([0, 1]), vertexCount: 2 });
+  draw();
+  assert.deepEqual(loader.uploads, [[1, 0], [0, 1]]);
+  assert.deepEqual(draws.slice(-2).map(pass => pass.time[0]), [targetTime, targetTime]);
+  // A late result must not restore either old indices or their associated time.
+  loader.send({ requestId: 1, snapshot: old, orderId: 1, depthIndex: new Uint32Array([1, 0]), vertexCount: 2 });
+  draw();
+  assert.equal(loader.uploads.length, 2);
+  assert.deepEqual(draws.slice(-2).map(pass => pass.time[0]), [targetTime, targetTime]);
+  assert.ok(draws.every(pass => pass.view[12] === view[12]));
+
+  delete state.time;
+  draw(false);
+  assert.ok(draws.slice(-2).every(pass => !Object.hasOwn(pass, 'time')));
+
+  // A replacement model has its own worker owner, buffer and readiness.
+  const replacement = handlerHarness();
+  object.sortSource = replacement.targetObject;
+  const previousDraws = draws.length;
+  loader.send({ requestId: 10, snapshot: { ...old, requestId: 10 }, orderId: 3,
+    depthIndex: new Uint32Array([1, 0]), vertexCount: 2 });
+  draw();
+  assert.equal(draws.length, previousDraws);
+  assert.equal(replacement.uploads.length, 0);
+  assert.equal(sent.at(-1).snapshot.requestId, 1);
+});

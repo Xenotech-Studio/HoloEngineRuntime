@@ -38,6 +38,7 @@ export class Camera {
     this._position = options.position || [0, 0, 0];
     this._yawRad = options.yawRad ?? 0;
     this._pitchRad = options.pitchRad ?? 0;
+    this._rollRad = Number.isFinite(options.rollRad) ? options.rollRad : 0;
     this._forwardHorizontalRef = options.forwardHorizontalRef || [0, 0, 1];
     this._worldUp = options.worldUp || [0, 1, 0];
 
@@ -92,6 +93,87 @@ export class Camera {
     // 限制 pitch 范围，避免万向锁
     this._pitchRad = Math.max(-PITCH_LIMIT_RAD, Math.min(PITCH_LIMIT_RAD, value));
     this._invalidateCache();
+  }
+
+  get rollRad() {
+    return this._rollRad;
+  }
+
+  set rollRad(value) {
+    this._rollRad = Number.isFinite(value) ? value % (2 * Math.PI) : 0;
+    this._invalidateCache();
+  }
+
+  // A navigation frame keeps a fixed reference up and a horizontal heading.
+  // Pitch projects that frame into the screen but never changes its reference.
+  get navigationFrame() {
+    return {
+      up: this.worldUp,
+      heading: this.forwardHorizontalRef,
+      yaw: this.yawRad,
+      pitch: this.pitchRad,
+    };
+  }
+
+  setNavigationFrame(frame) {
+    const vector = value => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
+    if (!frame || !vector(frame.up) || !vector(frame.heading) ||
+        !Number.isFinite(frame.yaw) || !Number.isFinite(frame.pitch) ||
+        Math.hypot(...frame.up) < 1e-6) return false;
+    const up = this._normalize(frame.up);
+    const alongUp = frame.heading.reduce((sum, value, i) => sum + value * up[i], 0);
+    const heading = frame.heading.map((value, i) => value - alongUp * up[i]);
+    if (Math.hypot(...heading) < 1e-6) return false;
+    this._worldUp = up;
+    this._forwardHorizontalRef = this._normalize(heading);
+    this._yawRad = frame.yaw;
+    this._pitchRad = frame.pitch;
+    this._rollRad = 0;
+    this._invalidateCache();
+    return true;
+  }
+
+  rollNavigation(angle) {
+    const forward = this.rotation.map(row => row[2]);
+    const [x, y, z] = forward;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const rotate = ([a, b, c]) => {
+      const parallel = (x * a + y * b + z * c) * (1 - cos);
+      return [
+        a * cos + (y * c - z * b) * sin + x * parallel,
+        b * cos + (z * a - x * c) * sin + y * parallel,
+        c * cos + (x * b - y * a) * sin + z * parallel,
+      ];
+    };
+    const frame = this.navigationFrame;
+    this.setNavigationFrame({ ...frame, up: rotate(frame.up), heading: rotate(frame.heading) });
+  }
+
+  rotateNavigation(yaw, pitch) {
+    this._yawRad = (this._yawRad + yaw) % (2 * Math.PI);
+    this._pitchRad = (this._pitchRad + pitch) % (2 * Math.PI);
+    this._invalidateCache();
+  }
+
+  aimNavigation(direction, up = this.worldUp) {
+    const forward = this._normalize(direction);
+    const unitUp = this._normalize(up);
+    const vertical = forward.reduce((sum, value, i) => sum + value * unitUp[i], 0);
+    const horizontal = forward.map((value, i) => value - vertical * unitUp[i]);
+    const length = Math.hypot(...horizontal);
+    // Keep the same side of the pole when aiming from an inverted view.
+    const side = Math.cos(this._pitchRad) < 0 ? -1 : 1;
+    let heading = horizontal.map(v => side * v);
+    if (length <= 1e-6) {
+      // At a pole the heading is otherwise undefined. Carry the current
+      // screen-right axis into the new frame to keep the approach continuous.
+      const [x, y, z] = this.rotation.map(row => row[0]);
+      const [a, b, c] = unitUp;
+      heading = [y * c - z * b, z * a - x * c, x * b - y * a];
+      if (Math.hypot(...heading) < 1e-6) heading = Math.abs(a) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+    }
+    return this.setNavigationFrame({ up: unitUp, heading, yaw: 0, pitch: Math.atan2(vertical, side * length) });
   }
 
   get forwardHorizontalRef() {
@@ -222,6 +304,16 @@ export class Camera {
       this._worldUp,
       this._forwardHorizontalRef
     );
+
+    if (this._rollRad) {
+      const cosine = Math.cos(this._rollRad);
+      const sine = Math.sin(this._rollRad);
+      for (const row of rotation) {
+        const [right, up] = row;
+        row[0] = cosine * right + sine * up;
+        row[1] = cosine * up - sine * right;
+      }
+    }
 
     this._rotationCache = rotation.map(row => [...row]); // 缓存副本
     return rotation.map(row => [...row]); // 返回副本
@@ -376,7 +468,9 @@ export class Camera {
     ]);
 
     // 计算 right 和 up（确保正交，roll=0）
-    let right = cross(worldUp, forward);
+    // The horizontal heading supplies the right axis even at a pole and
+    // keeps its sign as pitch crosses over to the other hemisphere.
+    let right = cross(worldUp, rotatedHorizontalNorm);
     const rightLen = Math.hypot(right[0], right[1], right[2]);
     if (rightLen < 1e-6) {
       // forward 与 worldUp 平行，使用默认参考方向
@@ -481,6 +575,7 @@ export class Camera {
       fy: this._targetVerticalFOV !== null ? this._fy : this.fy,  // 如果有 FOV，返回原始 fy
       yawRad: this._yawRad,
       pitchRad: this._pitchRad,
+      rollRad: this._rollRad,
       forwardHorizontalRef: [...this._forwardHorizontalRef],
       worldUp: [...this._worldUp],
       targetVerticalFOV: this._targetVerticalFOV, // 包含 FOV 信息，供 HoloRP 使用
@@ -506,6 +601,7 @@ export class Camera {
         worldUp: plainObject.worldUp || [0, 1, 0],
         fx: plainObject.fx,
         fy: plainObject.fy,
+        rollRad: plainObject.rollRad,
         targetVerticalFOV: plainObject.targetVerticalFOV,
         znear: plainObject.znear,
         zfar: plainObject.zfar,
@@ -555,6 +651,7 @@ export class Camera {
         worldUp: worldUp,
         fx: plainObject.fx,
         fy: plainObject.fy,
+        rollRad: plainObject.rollRad,
         targetVerticalFOV: plainObject.targetVerticalFOV,
         znear: plainObject.znear,
         zfar: plainObject.zfar,
@@ -573,6 +670,7 @@ export class Camera {
       worldUp: [0, 1, 0],
       fx: plainObject.fx || 1000,
       fy: plainObject.fy || 1000,
+      rollRad: plainObject.rollRad,
       targetVerticalFOV: plainObject.targetVerticalFOV,
       znear: plainObject.znear,
       zfar: plainObject.zfar,
@@ -591,6 +689,7 @@ export class Camera {
       position: [...this._position],
       yawRad: this._yawRad,
       pitchRad: this._pitchRad,
+      rollRad: this._rollRad,
       forwardHorizontalRef: [...this._forwardHorizontalRef],
       worldUp: [...this._worldUp],
       fx: this._fx,

@@ -1,5 +1,6 @@
 import { useRef, useState, useCallback } from 'react';
 import { parseFtgsPly } from '../utils/ftgsPly.js';
+import { openModelDownload } from '../utils/modelDownload.js';
 
 /**
  * 解析PLY文件header
@@ -168,15 +169,21 @@ function convertPlyToTextureData(vertices, header) {
  * @returns {Promise<Object>} Static data includes vertices; native FTGS returns
  * representation=freetimegs, gaussianCount, ftgsMetadata and float 4D/SH data.
  */
-export async function loadPlyFile(url) {
-  const response = await fetch(url, { mode: 'cors', credentials: 'omit' });
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText} - Unable to load ${url}`);
-
-  const arrayBuffer = await response.arrayBuffer();
+export async function loadPlyFile(url, options) {
+  const download = await openModelDownload(url, options);
+  let arrayBuffer;
+  try {
+    arrayBuffer = await download.arrayBuffer();
+  } finally {
+    await download.close();
+  }
   // Content determines temporal representation. A normal PLY returns null and
   // continues through the original static 3DGS decoder below, unchanged.
   const ftgs = parseFtgsPly(arrayBuffer, url);
-  if (ftgs) return ftgs;
+  return ftgs ?? parseStaticPly(arrayBuffer);
+}
+
+export function parseStaticPly(arrayBuffer) {
   const dataView = new DataView(arrayBuffer);
   const textDecoder = new TextDecoder();
   const maxHeaderSize = Math.min(8192, arrayBuffer.byteLength);

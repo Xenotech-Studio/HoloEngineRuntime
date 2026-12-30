@@ -300,3 +300,67 @@ export function pointToRayDistance(point, ray) {
   
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
+
+/**
+ * Map a browser client-space pointer coordinate (e.g. MouseEvent.clientX/Y)
+ * into a world-space ray, properly accounting for CSS canvas scaling, DPR,
+ * SSAA supersampling, and parent viewport zoom (e.g. xyflow transforms).
+ *
+ * @param {HTMLCanvasElement} canvas
+ * @param {number} clientX
+ * @param {number} clientY
+ * @param {number[]} viewMatrix - 4x4 column-major world-to-view matrix
+ * @param {number[]} projectionMatrix - 4x4 column-major projection matrix
+ * @returns {{ray: {origin: number[], direction: number[]}, canvasX: number, canvasY: number, scaleX: number, scaleY: number, width: number, height: number}|null}
+ */
+export function clientPointToRay(canvas, clientX, clientY, viewMatrix, projectionMatrix) {
+  if (!canvas || !viewMatrix || viewMatrix.length !== 16 || !projectionMatrix || projectionMatrix.length !== 16) {
+    return null;
+  }
+  const rect = canvas.getBoundingClientRect();
+  const w = canvas.width;
+  const h = canvas.height;
+  if (!(rect.width > 0 && rect.height > 0 && w > 0 && h > 0)) return null;
+
+  const x = clientX - rect.left;
+  const y = clientY - rect.top;
+  if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null;
+
+  const scaleX = w / rect.width;
+  const scaleY = h / rect.height;
+  const canvasX = x * scaleX;
+  const canvasY = y * scaleY;
+  const ray = screenToRay(canvasX, canvasY, viewMatrix, projectionMatrix, w, h);
+  if (!ray) return null;
+  return { ray, canvasX, canvasY, scaleX, scaleY, width: w, height: h };
+}
+
+/**
+ * Transform a 3D point by a column-major 4x4 matrix.
+ */
+export function transformPointByMatrix(point, matrix) {
+  if (!matrix || matrix.length !== 16) return [point[0], point[1], point[2]];
+  const [x, y, z] = point;
+  const w = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15];
+  const invW = Math.abs(w) > 1e-8 ? 1 / w : 1;
+  return [
+    (matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) * invW,
+    (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) * invW,
+    (matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]) * invW,
+  ];
+}
+
+/**
+ * Transform a world-space ray into local space using the inverse model matrix.
+ */
+export function transformRayByMatrix(ray, invMatrix) {
+  if (!ray || !invMatrix || invMatrix.length !== 16) return ray;
+  const origin = transformPointByMatrix(ray.origin, invMatrix);
+  const [dx, dy, dz] = ray.direction;
+  const lx = invMatrix[0] * dx + invMatrix[4] * dy + invMatrix[8] * dz;
+  const ly = invMatrix[1] * dx + invMatrix[5] * dy + invMatrix[9] * dz;
+  const lz = invMatrix[2] * dx + invMatrix[6] * dy + invMatrix[10] * dz;
+  const len = Math.hypot(lx, ly, lz);
+  if (len < 1e-8) return null;
+  return { origin, direction: [lx / len, ly / len, lz / len] };
+}

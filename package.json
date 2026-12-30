@@ -42,6 +42,7 @@
     "./utils/ply3dgsLoader": "./src/utils/ply3dgsLoader.js",
     "./utils/splatObjectLoader": "./src/utils/splatObjectLoader.js",
     "./utils/kiriv": "./src/utils/kiriv.js",
+    "./utils/k4d": "./src/utils/k4d.js",
     "./utils/meshLoader": "./src/utils/meshLoader.js",
     "./utils/sceneManager": "./src/utils/sceneManager.js"
   }
